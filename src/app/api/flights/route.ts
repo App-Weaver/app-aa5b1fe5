@@ -21,6 +21,7 @@ export interface SavedFlightRow {
   seat_side: string;
   departure_iso: string | null;
   ai_brief: string | null;
+  instance_id: string | null;
   created_at: string;
   updated_at: string;
 }
@@ -86,6 +87,7 @@ export async function POST(request: Request) {
     const seatSide = body.seatSide === "right" ? "right" : "left";
     const departureIso = typeof body.departureIso === "string" ? body.departureIso.slice(0, 40) : null;
     const aiBrief = typeof body.aiBrief === "string" ? body.aiBrief.slice(0, 4000) : null;
+    const instanceId = typeof body.instanceId === "string" ? body.instanceId.slice(0, 120) : null;
 
     if (
       !flightNumber ||
@@ -111,12 +113,12 @@ export async function POST(request: Request) {
         id, user_id, flight_number, airline_name,
         origin_code, origin_name, origin_lat, origin_lng,
         destination_code, destination_name, destination_lat, destination_lng,
-        duration_minutes, distance_km, seat_side, departure_iso, ai_brief
+        duration_minutes, distance_km, seat_side, departure_iso, ai_brief, instance_id
       ) VALUES (
         ${id}, ${session.user.id}, ${flightNumber}, ${airlineName || "Commercial Flight"},
         ${originCode}, ${originName || originCode}, ${originLat}, ${originLng},
         ${destinationCode}, ${destinationName || destinationCode}, ${destinationLat}, ${destinationLng},
-        ${durationMinutes}, ${distanceKm}, ${seatSide}, ${departureIso}, ${aiBrief}
+        ${durationMinutes}, ${distanceKm}, ${seatSide}, ${departureIso}, ${aiBrief}, ${instanceId}
       )
       RETURNING *
     `) as SavedFlightRow[];

@@ -29,13 +29,21 @@ import {
   Cloud,
   Loader2,
   Crosshair,
+  RefreshCw,
+  Calendar,
+  GitBranch,
+  Radio,
+  ArrowRight,
+  X,
 } from "lucide-react";
+import { AIRPORTS } from "@/lib/flight/airports";
 import {
-  AIRPORTS,
-  CURATED_FLIGHTS,
-  resolveFlightByNumber,
-  type ResolvedFlight,
-} from "@/lib/flight/airports";
+  flightLookupEngine,
+  type FlightDiscoveryResult,
+  type FlightInstance,
+  type InstanceRefreshResult,
+} from "@/lib/flight/lookup";
+import type { FlightStatus } from "@/lib/flight/cache";
 import { AERIAL_LANDMARKS, type LandmarkCategory } from "@/lib/flight/landmarks";
 import {
   computeCorridorTiles,
@@ -81,6 +89,17 @@ interface WindowSeatAppProps {
 type SidebarTab = "window" | "ai" | "saved";
 type TrackingMode = "manual" | "live" | "sim" | "gps";
 
+const QUICK_PICKS = [
+  { query: "DL 405", label: "DL 405", sub: "JFK→LAX" },
+  { query: "F9 2345", label: "F9 2345", sub: "DEN→SFO" },
+  { query: "WN 1420", label: "WN 1420", sub: "Multi-leg" },
+  { query: "UA 8812", label: "UA 8812", sub: "Codeshare" },
+  { query: "UA 1", label: "UA 1", sub: "Overlap" },
+  { query: "DL 888", label: "DL 888", sub: "Diverted" },
+  { query: "FFT345P", label: "FFT345P", sub: "ICAO+Suffix" },
+  { query: "BA 117", label: "BA 117", sub: "LHR→JFK" },
+];
+
 function categoryLabel(cat: LandmarkCategory): string {
   switch (cat) {
     case "peak":
@@ -117,6 +136,43 @@ function CategoryIcon({ category }: { category: LandmarkCategory }) {
   }
 }
 
+function statusBadgeClasses(status: FlightStatus): string {
+  switch (status) {
+    case "active":
+      return "border-emerald-500/40 bg-emerald-500/15 text-emerald-300";
+    case "delayed":
+      return "border-amber-500/45 bg-amber-500/15 text-amber-300";
+    case "diverted":
+      return "border-rose-500/50 bg-rose-500/15 text-rose-300";
+    case "arrived":
+      return "border-sky-500/40 bg-sky-500/15 text-sky-300";
+    case "cancelled":
+      return "border-rose-500/40 bg-rose-950/60 text-rose-300";
+    default:
+      return "border-slate-600/60 bg-slate-800/80 text-slate-300";
+  }
+}
+
+function formatLocalTime(isoUtc: string | null, ianaTimezone: string): string {
+  if (!isoUtc) return "—";
+  try {
+    return new Intl.DateTimeFormat("en-US", {
+      timeZone: ianaTimezone,
+      hour: "2-digit",
+      minute: "2-digit",
+      hour12: false,
+    }).format(new Date(isoUtc));
+  } catch {
+    return isoUtc.slice(11, 16) + "Z";
+  }
+}
+
+function getDefaultInitialInstance(): FlightInstance {
+  const res = flightLookupEngine.discover({ flightNumber: "DL 405" });
+  if (res.status === "resolved") return res.flight;
+  return flightLookupEngine.createCustomRouteInstance("DL 405", "JFK", "LAX")!;
+}
+
 export function WindowSeatApp({ initialUser }: WindowSeatAppProps) {
   // Auth state
   const sessionHook = authClient.useSession();
@@ -139,19 +195,32 @@ export function WindowSeatApp({ initialUser }: WindowSeatAppProps) {
 
   const [authModalOpen, setAuthModalOpen] = useState(false);
 
-  // Flight search & active flight state
+  // Flight discovery & immutable instanceId state
   const [flightInput, setFlightInput] = useState("DL 405");
+  const [dateInput, setDateInput] = useState("");
   const [showCustomRoute, setShowCustomRoute] = useState(false);
   const [customOrigin, setCustomOrigin] = useState("JFK");
   const [customDest, setCustomDest] = useState("LAX");
-  const [activeFlight, setActiveFlight] = useState<ResolvedFlight>(() => {
-    return resolveFlightByNumber("DL 405")!;
-  });
+  const [activeInstance, setActiveInstance] = useState<FlightInstance>(() =>
+    getDefaultInitialInstance()
+  );
+  const [searching, setSearching] = useState(false);
+  const [ambiguousCandidates, setAmbiguousCandidates] = useState<FlightInstance[] | null>(
+    null
+  );
+  const [lookupError, setLookupError] = useState<string | null>(null);
+  const [lookupMeta, setLookupMeta] = useState<{
+    retriedAdjacentDates?: boolean;
+    ttlSeconds?: number;
+    lastRefreshedUtc?: string;
+  }>({});
+  const [refreshingInstance, setRefreshingInstance] = useState(false);
+
   const [seatSide, setSeatSide] = useState<WindowSide>("left");
   const [filterWindowOnly, setFilterWindowOnly] = useState(false);
 
   // Progress & tracking state
-  const [progress, setProgress] = useState(0.58); // Starts near Rockies / Grand Canyon on DL 405
+  const [progress, setProgress] = useState(0.58);
   const [trackingMode, setTrackingMode] = useState<TrackingMode>("manual");
   const [departureTimeMs, setDepartureTimeMs] = useState<number>(
     () => Date.now() - 190 * 60 * 1000
@@ -189,16 +258,19 @@ export function WindowSeatApp({ initialUser }: WindowSeatAppProps) {
 
   const effectiveOffline = !isBrowserOnline || airplaneModePreview;
 
+  // Map plots to diverted airport if diverted, while always preserving destinationIata in flight metadata
+  const mapDestination = activeInstance.divertedTo ?? activeInstance.destination;
+
   // Derived flight path & landmarks
   const { points: pathPoints, distanceKm } = useMemo(
     () =>
       generateFlightPath(
-        activeFlight.origin,
-        activeFlight.destination,
-        activeFlight.durationMinutes,
+        activeInstance.origin,
+        mapDestination,
+        activeInstance.durationMinutes,
         120
       ),
-    [activeFlight]
+    [activeInstance.origin, mapDestination, activeInstance.durationMinutes]
   );
 
   const currentPoint = useMemo(
@@ -230,10 +302,13 @@ export function WindowSeatApp({ initialUser }: WindowSeatAppProps) {
     [routeLandmarks, filterWindowOnly, seatSide]
   );
 
-  const currentPackId = `${activeFlight.flightNumber.replace(/\s+/g, "")}-${activeFlight.origin.code}-${activeFlight.destination.code}`;
+  const currentPackId = activeInstance.instanceId;
   const activeOfflinePack = useMemo(
-    () => offlinePacks.find((p) => p.id === currentPackId) ?? null,
-    [offlinePacks, currentPackId]
+    () =>
+      offlinePacks.find(
+        (p) => p.id === currentPackId || p.instanceId === activeInstance.instanceId
+      ) ?? null,
+    [offlinePacks, currentPackId, activeInstance.instanceId]
   );
 
   // Register Service Worker & online/offline listeners
@@ -281,7 +356,7 @@ export function WindowSeatApp({ initialUser }: WindowSeatAppProps) {
         setCloudFlights(Array.isArray(data.flights) ? data.flights : []);
       }
     } catch {
-      // Offline or unreachable — keep local state
+      // Offline or unreachable
     }
   }, [user]);
 
@@ -301,7 +376,7 @@ export function WindowSeatApp({ initialUser }: WindowSeatAppProps) {
     if (trackingMode === "live") {
       const updateFromClock = () => {
         const elapsedMin = (Date.now() - departureTimeMs) / 60000;
-        const p = Math.max(0, Math.min(1, elapsedMin / activeFlight.durationMinutes));
+        const p = Math.max(0, Math.min(1, elapsedMin / activeInstance.durationMinutes));
         setProgress(p);
       };
       updateFromClock();
@@ -335,35 +410,139 @@ export function WindowSeatApp({ initialUser }: WindowSeatAppProps) {
 
     setGpsOverride(null);
     setGpsStatus(null);
-  }, [trackingMode, departureTimeMs, activeFlight.durationMinutes]);
+  }, [trackingMode, departureTimeMs, activeInstance.durationMinutes]);
 
-  function loadResolvedFlight(resolved: ResolvedFlight, savedBrief?: string | null) {
-    setActiveFlight(resolved);
-    setFlightInput(resolved.flightNumber);
-    setCustomOrigin(resolved.origin.code);
-    setCustomDest(resolved.destination.code);
+  function lockOntoFlightInstance(
+    inst: FlightInstance,
+    savedBrief?: string | null,
+    meta?: { retriedAdjacentDates?: boolean; ttlSeconds?: number }
+  ) {
+    flightLookupEngine.upsertInstance(inst);
+    setActiveInstance(inst);
+    setFlightInput(inst.marketing.display);
+    setCustomOrigin(inst.originIata);
+    setCustomDest(inst.destinationIata);
+    setAmbiguousCandidates(null);
+    setLookupError(null);
+    setLookupMeta({
+      retriedAdjacentDates: meta?.retriedAdjacentDates,
+      ttlSeconds: meta?.ttlSeconds,
+      lastRefreshedUtc: new Date().toISOString(),
+    });
     setSelectedLandmarkId(null);
-    setProgress(0.32);
-    setAiBrief(savedBrief ?? null);
+    setProgress(0.38);
+
+    const matchingPack = offlinePacks.find(
+      (p) => p.id === inst.instanceId || p.instanceId === inst.instanceId
+    );
+    setAiBrief(savedBrief ?? matchingPack?.aiBrief ?? null);
     setAiError(null);
     setCloudStatus(null);
   }
 
+  async function runDiscovery(
+    rawQuery: string,
+    opts?: { date?: string; origin?: string; destination?: string }
+  ) {
+    setSearching(true);
+    setLookupError(null);
+    setAmbiguousCandidates(null);
+
+    try {
+      let result: FlightDiscoveryResult;
+
+      if (effectiveOffline) {
+        result = flightLookupEngine.discover({
+          flightNumber: rawQuery,
+          date: opts?.date || undefined,
+          originIata: opts?.origin || undefined,
+          destinationIata: opts?.destination || undefined,
+        });
+      } else {
+        const params = new URLSearchParams({ q: rawQuery });
+        if (opts?.date) params.set("date", opts.date);
+        if (opts?.origin) params.set("origin", opts.origin);
+        if (opts?.destination) params.set("destination", opts.destination);
+        const res = await fetch(`/api/flights/discover?${params.toString()}`);
+        result = (await res.json()) as FlightDiscoveryResult;
+      }
+
+      if (result.status === "not_found") {
+        setLookupError(result.reason);
+        return;
+      }
+
+      if (result.status === "ambiguous") {
+        setAmbiguousCandidates(result.candidates);
+        return;
+      }
+
+      lockOntoFlightInstance(result.flight, null, {
+        retriedAdjacentDates: result.retriedAdjacentDates,
+        ttlSeconds: result.cacheTtlSeconds,
+      });
+    } catch {
+      const localRes = flightLookupEngine.discover({
+        flightNumber: rawQuery,
+        date: opts?.date || undefined,
+        originIata: opts?.origin || undefined,
+        destinationIata: opts?.destination || undefined,
+      });
+      if (localRes.status === "resolved") {
+        lockOntoFlightInstance(localRes.flight);
+      } else if (localRes.status === "ambiguous") {
+        setAmbiguousCandidates(localRes.candidates);
+      } else {
+        setLookupError(localRes.reason);
+      }
+    } finally {
+      setSearching(false);
+    }
+  }
+
   function handleFlightSearch(e: FormEvent) {
     e.preventDefault();
-    const resolved = resolveFlightByNumber(
-      flightInput,
-      showCustomRoute ? customOrigin : undefined,
-      showCustomRoute ? customDest : undefined
-    );
-    if (!resolved) return;
+    runDiscovery(flightInput, {
+      date: dateInput || undefined,
+      origin: showCustomRoute ? customOrigin : undefined,
+      destination: showCustomRoute ? customDest : undefined,
+    });
+  }
 
-    const matchingPack = offlinePacks.find(
-      (p) =>
-        p.id ===
-        `${resolved.flightNumber.replace(/\s+/g, "")}-${resolved.origin.code}-${resolved.destination.code}`
-    );
-    loadResolvedFlight(resolved, matchingPack?.aiBrief ?? null);
+  /**
+   * Refreshes live status strictly by immutable instanceId (never re-queries by flight number).
+   */
+  async function handleRefreshByInstanceId() {
+    setRefreshingInstance(true);
+    try {
+      if (effectiveOffline) {
+        const local = flightLookupEngine.getInstance(activeInstance.instanceId);
+        if (local.flight) {
+          setActiveInstance(local.flight);
+          setLookupMeta({
+            ttlSeconds: local.policy?.ttlSeconds,
+            lastRefreshedUtc: local.fetchedAtUtc,
+          });
+        }
+        return;
+      }
+
+      const res = await fetch(
+        `/api/flights/instance/${encodeURIComponent(activeInstance.instanceId)}`
+      );
+      if (res.ok) {
+        const data = (await res.json()) as InstanceRefreshResult;
+        if (data.flight) {
+          setActiveInstance(data.flight);
+          setLookupMeta({
+            ttlSeconds: data.policy?.ttlSeconds,
+            lastRefreshedUtc: data.fetchedAtUtc,
+          });
+        }
+      }
+    } finally {
+      setRefreshingInstance(false);
+    }
   }
 
   async function handleDownloadOfflinePack() {
@@ -373,9 +552,7 @@ export function WindowSeatApp({ initialUser }: WindowSeatAppProps) {
       return;
     }
 
-    if (effectiveOffline) {
-      return;
-    }
+    if (effectiveOffline) return;
 
     const controller = new AbortController();
     downloadAbortRef.current = controller;
@@ -398,16 +575,17 @@ export function WindowSeatApp({ initialUser }: WindowSeatAppProps) {
       );
 
       const pack: OfflineFlightPack = {
-        id: currentPackId,
-        flightNumber: activeFlight.flightNumber,
-        airlineName: activeFlight.airlineName,
-        aircraft: activeFlight.aircraft,
-        origin: activeFlight.origin,
-        destination: activeFlight.destination,
-        durationMinutes: activeFlight.durationMinutes,
+        id: activeInstance.instanceId,
+        instanceId: activeInstance.instanceId,
+        flightNumber: activeInstance.marketing.display,
+        airlineName: activeInstance.operating.airlineName,
+        aircraft: activeInstance.aircraft,
+        origin: activeInstance.origin,
+        destination: activeInstance.destination,
+        durationMinutes: activeInstance.durationMinutes,
         distanceKm,
         seatSide,
-        departureIso: new Date(departureTimeMs).toISOString(),
+        departureIso: activeInstance.times.gateOut.scheduled,
         aiBrief,
         tileCount: result.completed,
         totalBytes: result.bytesDownloaded,
@@ -440,21 +618,22 @@ export function WindowSeatApp({ initialUser }: WindowSeatAppProps) {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
-          flightNumber: activeFlight.flightNumber,
-          airlineName: activeFlight.airlineName,
-          originCode: activeFlight.origin.code,
-          originName: activeFlight.origin.name,
-          originLat: activeFlight.origin.lat,
-          originLng: activeFlight.origin.lng,
-          destinationCode: activeFlight.destination.code,
-          destinationName: activeFlight.destination.name,
-          destinationLat: activeFlight.destination.lat,
-          destinationLng: activeFlight.destination.lng,
-          durationMinutes: activeFlight.durationMinutes,
+          flightNumber: activeInstance.marketing.display,
+          airlineName: activeInstance.operating.airlineName,
+          originCode: activeInstance.originIata,
+          originName: activeInstance.origin.name,
+          originLat: activeInstance.origin.lat,
+          originLng: activeInstance.origin.lng,
+          destinationCode: activeInstance.destinationIata,
+          destinationName: activeInstance.destination.name,
+          destinationLat: activeInstance.destination.lat,
+          destinationLng: activeInstance.destination.lng,
+          durationMinutes: activeInstance.durationMinutes,
           distanceKm,
           seatSide,
-          departureIso: new Date(departureTimeMs).toISOString(),
+          departureIso: activeInstance.times.gateOut.scheduled,
           aiBrief,
+          instanceId: activeInstance.instanceId,
         }),
       });
       if (res.ok) {
@@ -496,13 +675,13 @@ export function WindowSeatApp({ initialUser }: WindowSeatAppProps) {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           mode,
-          flightNumber: activeFlight.flightNumber,
-          originCode: activeFlight.origin.code,
-          originCity: activeFlight.origin.city,
-          destinationCode: activeFlight.destination.code,
-          destinationCity: activeFlight.destination.city,
+          flightNumber: activeInstance.operating.display,
+          originCode: activeInstance.originIata,
+          originCity: activeInstance.origin.city,
+          destinationCode: mapDestination.code,
+          destinationCity: mapDestination.city,
           seatSide,
-          durationMinutes: activeFlight.durationMinutes,
+          durationMinutes: activeInstance.durationMinutes,
           distanceKm,
           landmarks: routeLandmarks.slice(0, 10).map((l) => ({
             name: l.landmark.name,
@@ -527,7 +706,6 @@ export function WindowSeatApp({ initialUser }: WindowSeatAppProps) {
 
       if (typeof data.output === "string") {
         setAiBrief(data.output);
-        // Also persist into active offline pack if already downloaded
         if (activeOfflinePack) {
           await saveOfflinePack({
             ...activeOfflinePack,
@@ -539,7 +717,8 @@ export function WindowSeatApp({ initialUser }: WindowSeatAppProps) {
       }
     } catch {
       setAiError({
-        message: "You appear to be offline. Generate your AI guide before boarding to cache it for your flight.",
+        message:
+          "You appear to be offline. Generate your AI guide before boarding to cache it for your flight.",
         code: "offline",
       });
     } finally {
@@ -555,7 +734,7 @@ export function WindowSeatApp({ initialUser }: WindowSeatAppProps) {
 
   const remainingMin = Math.max(
     0,
-    activeFlight.durationMinutes - currentPoint.elapsedMin
+    activeInstance.durationMinutes - currentPoint.elapsedMin
   );
 
   return (
@@ -597,9 +776,7 @@ export function WindowSeatApp({ initialUser }: WindowSeatAppProps) {
               {effectiveOffline ? (
                 <>
                   <WifiOff className="h-3.5 w-3.5" />
-                  <span>
-                    {!isBrowserOnline ? "Offline" : "Airplane Preview"}
-                  </span>
+                  <span>{!isBrowserOnline ? "Offline" : "Airplane Preview"}</span>
                 </>
               ) : (
                 <>
@@ -659,7 +836,7 @@ export function WindowSeatApp({ initialUser }: WindowSeatAppProps) {
         </div>
       </header>
 
-      {/* Flight Input & Seat Configuration Bar */}
+      {/* Flight Discovery & Seat Configuration Bar */}
       <section className="border-b border-slate-800/70 bg-[#0A1222]">
         <div className="mx-auto max-w-[1600px] px-4 py-3 space-y-2.5">
           <div className="flex flex-wrap items-center gap-3 justify-between">
@@ -667,23 +844,38 @@ export function WindowSeatApp({ initialUser }: WindowSeatAppProps) {
               onSubmit={handleFlightSearch}
               className="flex flex-wrap items-center gap-2 flex-1 min-w-[280px]"
             >
-              <div className="relative flex-1 max-w-xs">
+              <div className="relative flex-1 min-w-[200px] max-w-xs">
                 <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400" />
                 <input
                   type="text"
                   value={flightInput}
                   onChange={(e) => setFlightInput(e.target.value)}
-                  placeholder="Flight # (e.g. DL 405, BA 117, UA 1)"
-                  aria-label="Flight number"
+                  placeholder="Flight # (e.g. F9 2345, FFT345P, WN 1420)"
+                  aria-label="Flight number search query"
                   className="w-full rounded-xl border border-slate-700/80 bg-[#070D19] py-2 pl-9 pr-3 font-mono text-sm font-semibold uppercase tracking-wide text-slate-100 placeholder:font-sans placeholder:font-normal placeholder:normal-case placeholder:text-slate-500 focus:border-sky-500 focus:outline-none focus:ring-2 focus:ring-sky-500/20"
+                />
+              </div>
+
+              {/* Optional Origin Local Departure Date */}
+              <div className="relative">
+                <Calendar className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-slate-400" />
+                <input
+                  type="date"
+                  value={dateInput}
+                  onChange={(e) => setDateInput(e.target.value)}
+                  aria-label="Origin local departure date (optional)"
+                  title="Departure date (anchored to origin airport local timezone)"
+                  className="rounded-xl border border-slate-700/80 bg-[#070D19] py-2 pl-8 pr-2.5 font-mono text-xs text-slate-200 focus:border-sky-500 focus:outline-none"
                 />
               </div>
 
               <button
                 type="submit"
-                className="rounded-xl bg-sky-500 px-4 py-2 text-xs font-semibold text-slate-950 shadow-sm hover:bg-sky-400 btn-interactive"
+                disabled={searching}
+                className="flex items-center gap-1.5 rounded-xl bg-sky-500 px-4 py-2 text-xs font-semibold text-slate-950 shadow-sm hover:bg-sky-400 disabled:opacity-60 btn-interactive"
               >
-                Load Flight Path
+                {searching && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+                Find Flight
               </button>
 
               <button
@@ -734,10 +926,115 @@ export function WindowSeatApp({ initialUser }: WindowSeatAppProps) {
             </div>
           </div>
 
+          {/* Discovery Error / Not Found Banner */}
+          {lookupError && (
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-rose-500/40 bg-rose-500/10 px-3.5 py-2.5 text-xs text-rose-200 animate-fade-up">
+              <div className="flex items-center gap-2">
+                <AlertTriangle className="h-4 w-4 shrink-0 text-rose-400" />
+                <span>{lookupError}</span>
+              </div>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setShowCustomRoute(true);
+                    setLookupError(null);
+                  }}
+                  className="rounded-lg border border-rose-400/40 bg-rose-500/20 px-2.5 py-1 text-[11px] font-semibold text-rose-100 hover:bg-rose-500/30 btn-interactive"
+                >
+                  Build Custom Route
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setLookupError(null)}
+                  aria-label="Dismiss error"
+                  className="rounded-lg p-1 text-rose-300 hover:bg-rose-500/20"
+                >
+                  <X className="h-3.5 w-3.5" />
+                </button>
+              </div>
+            </div>
+          )}
+
+          {/* Disambiguation Picker (Multi-leg / Overnight Delay Overlap) */}
+          {ambiguousCandidates && ambiguousCandidates.length > 1 && (
+            <div className="rounded-2xl border border-amber-400/45 bg-[#0E1729] p-3.5 shadow-xl space-y-2.5 animate-fade-up">
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <GitBranch className="h-4 w-4 text-amber-400" />
+                  <div>
+                    <h2 className="text-xs font-semibold text-amber-200">
+                      Multiple Flight Instances Found ({ambiguousCandidates.length})
+                    </h2>
+                    <p className="text-[11px] text-slate-400">
+                      Select the exact leg or departure date to lock onto its immutable{" "}
+                      <span className="font-mono text-slate-300">instanceId</span>.
+                    </p>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setAmbiguousCandidates(null)}
+                  aria-label="Close disambiguation"
+                  className="rounded-lg p-1 text-slate-400 hover:bg-slate-800 hover:text-slate-100"
+                >
+                  <X className="h-4 w-4" />
+                </button>
+              </div>
+
+              <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                {ambiguousCandidates.map((cand) => (
+                  <button
+                    key={cand.instanceId}
+                    type="button"
+                    onClick={() => lockOntoFlightInstance(cand)}
+                    className="flex flex-col gap-1.5 rounded-xl border border-slate-700/80 bg-[#070D19] p-3 text-left hover:border-sky-400/60 hover:bg-sky-500/5 card-interactive"
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="flex items-center gap-2 font-mono text-xs font-bold text-slate-100">
+                        <span className="text-sky-400">{cand.marketing.display}</span>
+                        <span>
+                          {cand.originIata} → {cand.destinationIata}
+                        </span>
+                      </div>
+                      <span
+                        className={`rounded-md border px-1.5 py-0.5 text-[10px] font-semibold uppercase ${statusBadgeClasses(
+                          cand.flightStatus
+                        )}`}
+                      >
+                        {cand.flightStatus}
+                      </span>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-2 text-[11px] text-slate-400 font-mono">
+                      <span>Origin date: {cand.originLocalDate}</span>
+                      <span>·</span>
+                      <span>
+                        Sched OUT{" "}
+                        {formatLocalTime(cand.times.gateOut.scheduled, cand.originTimezone)}{" "}
+                        ({cand.originIata})
+                      </span>
+                    </div>
+                    {cand.statusNote && (
+                      <div className="text-[11px] text-amber-300/90">
+                        {cand.statusNote}
+                      </div>
+                    )}
+                    <div className="flex items-center justify-between text-[10px] font-mono text-slate-500">
+                      <span className="truncate">{cand.instanceId}</span>
+                      <span className="text-sky-400 font-sans font-semibold shrink-0 ml-2 inline-flex items-center gap-0.5">
+                        Track <ArrowRight className="h-3 w-3" />
+                      </span>
+                    </div>
+                  </button>
+                ))}
+              </div>
+            </div>
+          )}
+
           {/* Expandable Custom Origin/Destination Selector */}
           {showCustomRoute && (
             <div className="flex flex-wrap items-center gap-2 rounded-xl border border-slate-800 bg-[#070D19] p-2.5 animate-fade-in">
-              <span className="text-xs text-slate-400 px-1">Override airports:</span>
+              <span className="text-xs text-slate-400 px-1">Custom flight route:</span>
               <select
                 value={customOrigin}
                 onChange={(e) => setCustomOrigin(e.target.value)}
@@ -766,37 +1063,38 @@ export function WindowSeatApp({ initialUser }: WindowSeatAppProps) {
               <button
                 type="button"
                 onClick={() => {
-                  const resolved = resolveFlightByNumber(
+                  const custom = flightLookupEngine.createCustomRouteInstance(
                     flightInput || "WS 101",
                     customOrigin,
-                    customDest
+                    customDest,
+                    dateInput || undefined
                   );
-                  if (resolved) loadResolvedFlight(resolved);
+                  if (custom) lockOntoFlightInstance(custom);
                 }}
                 className="rounded-lg bg-sky-500/20 border border-sky-500/40 px-3 py-1.5 text-xs font-semibold text-sky-300 hover:bg-sky-500/30 btn-interactive"
               >
-                Apply Route
+                Apply Custom Route
               </button>
             </div>
           )}
 
-          {/* Quick-Pick Popular Scenic Flights */}
+          {/* Quick-Pick Demo Flights */}
           <div className="flex items-center gap-1.5 overflow-x-auto pb-0.5">
             <span className="shrink-0 text-[11px] font-medium text-slate-500 mr-1">
-              Scenic flights:
+              Try flights:
             </span>
-            {CURATED_FLIGHTS.slice(0, 8).map((cf) => {
-              const isSelected = activeFlight.flightNumber === cf.flightNumber;
+            {QUICK_PICKS.map((qp) => {
+              const isSelected =
+                activeInstance.marketing.display.replace(/\s+/g, "") ===
+                qp.query.replace(/\s+/g, "");
               return (
                 <button
-                  key={cf.flightNumber}
+                  key={qp.query}
                   type="button"
                   onClick={() => {
-                    const resolved = resolveFlightByNumber(cf.flightNumber);
-                    if (resolved) {
-                      setShowCustomRoute(false);
-                      loadResolvedFlight(resolved);
-                    }
+                    setFlightInput(qp.query);
+                    setShowCustomRoute(false);
+                    runDiscovery(qp.query, { date: dateInput || undefined });
                   }}
                   className={`shrink-0 rounded-lg border px-2.5 py-1 text-[11px] font-mono transition-all btn-interactive ${
                     isSelected
@@ -804,10 +1102,7 @@ export function WindowSeatApp({ initialUser }: WindowSeatAppProps) {
                       : "border-slate-800 bg-[#0E1729] text-slate-400 hover:border-slate-700 hover:text-slate-200"
                   }`}
                 >
-                  {cf.flightNumber}{" "}
-                  <span className="text-slate-500">
-                    {cf.originCode}→{cf.destinationCode}
-                  </span>
+                  {qp.label} <span className="text-slate-500">{qp.sub}</span>
                 </button>
               );
             })}
@@ -819,11 +1114,160 @@ export function WindowSeatApp({ initialUser }: WindowSeatAppProps) {
       <main className="mx-auto grid w-full max-w-[1600px] flex-1 grid-cols-1 gap-4 p-4 lg:grid-cols-12">
         {/* Left/Center: Interactive Satellite Map + Telemetry + Offline Downloader */}
         <div className="flex flex-col gap-3 lg:col-span-8">
+          {/* Active Flight Identity, Codeshare, Diversion & Instance Lock Strip */}
+          <div className="rounded-2xl border border-slate-800/80 bg-[#0E1729] px-4 py-3 space-y-2.5 animate-fade-in">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="font-mono text-sm font-bold text-sky-400">
+                  {activeInstance.marketing.display}
+                </span>
+                <span
+                  className={`rounded-md border px-2 py-0.5 text-[10px] font-semibold uppercase ${statusBadgeClasses(
+                    activeInstance.flightStatus
+                  )}`}
+                >
+                  {activeInstance.flightStatus}
+                </span>
+                <span className="font-mono text-xs text-slate-200 font-semibold">
+                  {activeInstance.originIata} → {activeInstance.destinationIata}
+                  {activeInstance.divertedToIata && (
+                    <span className="ml-1.5 text-rose-300">
+                      (Diverted → {activeInstance.divertedToIata})
+                    </span>
+                  )}
+                </span>
+                {activeInstance.isCodeshare && (
+                  <span className="inline-flex items-center gap-1 rounded-md border border-indigo-400/40 bg-indigo-500/15 px-2 py-0.5 text-[11px] font-medium text-indigo-200">
+                    <Radio className="h-3 w-3" />
+                    Operated by {activeInstance.operating.airlineName}{" "}
+                    <span className="font-mono font-semibold">
+                      {activeInstance.operating.display}
+                    </span>
+                  </span>
+                )}
+              </div>
+
+              {/* Immutable instanceId & Refresh Button */}
+              <div className="flex items-center gap-2">
+                <span
+                  title={`Locked to immutable instanceId: ${activeInstance.instanceId} | ATC ${activeInstance.atcCallsign}`}
+                  className="hidden xl:inline-block rounded-lg border border-slate-800 bg-[#070D19] px-2 py-1 font-mono text-[10px] text-slate-400"
+                >
+                  {activeInstance.atcCallsign} · {activeInstance.instanceId}
+                </span>
+                <button
+                  type="button"
+                  onClick={handleRefreshByInstanceId}
+                  disabled={refreshingInstance}
+                  title="Refresh live operational status by immutable instanceId"
+                  className="flex items-center gap-1.5 rounded-lg border border-slate-700/80 bg-[#070D19] px-2.5 py-1 text-[11px] font-medium text-slate-300 hover:border-sky-500/50 hover:text-sky-200 btn-interactive"
+                >
+                  <RefreshCw
+                    className={`h-3 w-3 ${refreshingInstance ? "animate-spin text-sky-400" : ""}`}
+                  />
+                  <span>
+                    Refresh{lookupMeta.ttlSeconds ? ` (TTL ${lookupMeta.ttlSeconds}s)` : ""}
+                  </span>
+                </button>
+              </div>
+            </div>
+
+            {/* Diversion Preservation Alert */}
+            {activeInstance.divertedToIata && (
+              <div className="flex items-center gap-2 rounded-xl border border-rose-500/40 bg-rose-500/10 px-3 py-1.5 text-xs text-rose-200">
+                <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-rose-400" />
+                <span>
+                  Diverted to{" "}
+                  <strong className="font-mono">{activeInstance.divertedToIata}</strong>{" "}
+                  ({activeInstance.divertedTo?.city}). Original scheduled destination{" "}
+                  <strong className="font-mono">{activeInstance.destinationIata}</strong>{" "}
+                  is preserved.
+                </span>
+              </div>
+            )}
+
+            {/* Gate (OUT/IN) & Runway (OFF/ON) Times with Scheduled / Est / Actual */}
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 pt-0.5 font-mono text-[11px]">
+              <div className="rounded-lg border border-slate-800/80 bg-[#070D19] px-2.5 py-1.5">
+                <div className="text-[9px] uppercase text-slate-500">
+                  Gate OUT ({activeInstance.originIata})
+                </div>
+                <div className="text-slate-100 font-semibold">
+                  {formatLocalTime(
+                    activeInstance.times.gateOut.actual ??
+                      activeInstance.times.gateOut.estimated ??
+                      activeInstance.times.gateOut.scheduled,
+                    activeInstance.originTimezone
+                  )}
+                  <span className="ml-1.5 text-[10px] font-normal text-slate-400">
+                    {activeInstance.times.gateOut.actual
+                      ? "ACT"
+                      : activeInstance.times.gateOut.estimated !==
+                        activeInstance.times.gateOut.scheduled
+                      ? "EST"
+                      : "SCHED"}
+                  </span>
+                </div>
+              </div>
+
+              <div className="rounded-lg border border-slate-800/80 bg-[#070D19] px-2.5 py-1.5">
+                <div className="text-[9px] uppercase text-slate-500">
+                  Runway OFF ({activeInstance.originIata})
+                </div>
+                <div className="text-slate-100 font-semibold">
+                  {formatLocalTime(
+                    activeInstance.times.runwayOff.actual ??
+                      activeInstance.times.runwayOff.estimated ??
+                      activeInstance.times.runwayOff.scheduled,
+                    activeInstance.originTimezone
+                  )}
+                  <span className="ml-1.5 text-[10px] font-normal text-slate-400">
+                    {activeInstance.times.runwayOff.actual ? "ACT" : "EST"}
+                  </span>
+                </div>
+              </div>
+
+              <div className="rounded-lg border border-slate-800/80 bg-[#070D19] px-2.5 py-1.5">
+                <div className="text-[9px] uppercase text-slate-500">
+                  Runway ON ({mapDestination.code})
+                </div>
+                <div className="text-slate-100 font-semibold">
+                  {formatLocalTime(
+                    activeInstance.times.runwayOn.actual ??
+                      activeInstance.times.runwayOn.estimated ??
+                      activeInstance.times.runwayOn.scheduled,
+                    mapDestination.ianaTimezone
+                  )}
+                  <span className="ml-1.5 text-[10px] font-normal text-slate-400">
+                    {activeInstance.times.runwayOn.actual ? "ACT" : "EST"}
+                  </span>
+                </div>
+              </div>
+
+              <div className="rounded-lg border border-slate-800/80 bg-[#070D19] px-2.5 py-1.5">
+                <div className="text-[9px] uppercase text-slate-500">
+                  Gate IN ({mapDestination.code})
+                </div>
+                <div className="text-slate-100 font-semibold">
+                  {formatLocalTime(
+                    activeInstance.times.gateIn.actual ??
+                      activeInstance.times.gateIn.estimated ??
+                      activeInstance.times.gateIn.scheduled,
+                    mapDestination.ianaTimezone
+                  )}
+                  <span className="ml-1.5 text-[10px] font-normal text-slate-400">
+                    {activeInstance.times.gateIn.actual ? "ACT" : "EST"}
+                  </span>
+                </div>
+              </div>
+            </div>
+          </div>
+
           {/* Map Container with Floating Telemetry HUD */}
-          <div className="relative h-[460px] sm:h-[540px] lg:h-[600px] w-full animate-fade-in">
+          <div className="relative h-[440px] sm:h-[510px] lg:h-[540px] w-full animate-fade-in">
             <OfflineSatelliteMap
-              origin={activeFlight.origin}
-              destination={activeFlight.destination}
+              origin={activeInstance.origin}
+              destination={mapDestination}
               pathPoints={pathPoints}
               currentPoint={currentPoint}
               gpsOverride={gpsOverride}
@@ -841,45 +1285,29 @@ export function WindowSeatApp({ initialUser }: WindowSeatAppProps) {
 
             {/* Top-Left Telemetry Overlay */}
             <div className="pointer-events-none absolute left-14 top-3 z-[500] flex flex-wrap items-center gap-2">
-              <div className="pointer-events-auto flex items-center gap-3 rounded-xl border border-slate-700/70 bg-[#070D19]/88 px-3.5 py-2 backdrop-blur-md shadow-xl">
+              <div className="pointer-events-auto flex items-center gap-3 rounded-xl border border-slate-700/70 bg-[#070D19]/88 px-3.5 py-2 backdrop-blur-md shadow-xl font-mono text-[11px]">
                 <div>
-                  <div className="flex items-center gap-2">
-                    <span className="font-mono text-sm font-bold text-sky-400">
-                      {activeFlight.flightNumber}
-                    </span>
-                    <span className="font-mono text-xs font-semibold text-slate-200">
-                      {activeFlight.origin.code} → {activeFlight.destination.code}
-                    </span>
-                  </div>
-                  <div className="text-[11px] text-slate-400">
-                    {activeFlight.airlineName} · {activeFlight.aircraft}
+                  <div className="text-[9px] uppercase text-slate-500">Alt</div>
+                  <div className="text-slate-100">
+                    {currentPoint.altitudeFt.toLocaleString()} ft
                   </div>
                 </div>
-
-                <div className="hidden sm:flex items-center gap-3 border-l border-slate-700/70 pl-3 font-mono text-[11px]">
-                  <div>
-                    <div className="text-[9px] uppercase text-slate-500">Alt</div>
-                    <div className="text-slate-100">
-                      {currentPoint.altitudeFt.toLocaleString()} ft
-                    </div>
+                <div>
+                  <div className="text-[9px] uppercase text-slate-500">GS</div>
+                  <div className="text-slate-100">
+                    {currentPoint.groundspeedKts} kts
                   </div>
-                  <div>
-                    <div className="text-[9px] uppercase text-slate-500">GS</div>
-                    <div className="text-slate-100">
-                      {currentPoint.groundspeedKts} kts
-                    </div>
+                </div>
+                <div>
+                  <div className="text-[9px] uppercase text-slate-500">HDG</div>
+                  <div className="text-slate-100">
+                    {Math.round(currentPoint.bearing).toString().padStart(3, "0")}°
                   </div>
-                  <div>
-                    <div className="text-[9px] uppercase text-slate-500">HDG</div>
-                    <div className="text-slate-100">
-                      {Math.round(currentPoint.bearing).toString().padStart(3, "0")}°
-                    </div>
-                  </div>
-                  <div>
-                    <div className="text-[9px] uppercase text-slate-500">Dist</div>
-                    <div className="text-slate-100">
-                      {distanceKm.toLocaleString()} km
-                    </div>
+                </div>
+                <div>
+                  <div className="text-[9px] uppercase text-slate-500">Dist</div>
+                  <div className="text-slate-100">
+                    {distanceKm.toLocaleString()} km
                   </div>
                 </div>
               </div>
@@ -912,7 +1340,7 @@ export function WindowSeatApp({ initialUser }: WindowSeatAppProps) {
               </button>
             </div>
 
-            {/* Floating Live Window Spotlight Banner (Bottom-Left over Map) */}
+            {/* Floating Live Window Spotlight Banner */}
             {visibleNowLandmarks.length > 0 && (
               <div className="absolute bottom-4 left-3 right-3 sm:right-auto sm:max-w-sm z-[500] animate-fade-up">
                 <button
@@ -951,7 +1379,7 @@ export function WindowSeatApp({ initialUser }: WindowSeatAppProps) {
               <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
                 <div className="flex items-center gap-2 font-mono">
                   <span className="font-semibold text-sky-400">
-                    {activeFlight.origin.code}
+                    {activeInstance.originIata}
                   </span>
                   <span className="text-slate-400">
                     T+{formatDuration(currentPoint.elapsedMin)}
@@ -982,7 +1410,6 @@ export function WindowSeatApp({ initialUser }: WindowSeatAppProps) {
                     type="button"
                     onClick={() => {
                       if (trackingMode !== "live") {
-                        // Sync takeoff time to current scrubber position so live clock continues seamlessly
                         setDepartureTimeMs(
                           Date.now() - currentPoint.elapsedMin * 60 * 1000
                         );
@@ -1021,7 +1448,7 @@ export function WindowSeatApp({ initialUser }: WindowSeatAppProps) {
                     -{formatDuration(remainingMin)}
                   </span>
                   <span className="font-semibold text-emerald-400">
-                    {activeFlight.destination.code}
+                    {mapDestination.code}
                   </span>
                 </div>
               </div>
@@ -1154,7 +1581,7 @@ export function WindowSeatApp({ initialUser }: WindowSeatAppProps) {
         </div>
 
         {/* Right Column: Out Your Window HUD / AI Guide / Saved Packs */}
-        <aside className="flex flex-col rounded-2xl border border-slate-800/80 bg-[#0E1729] overflow-hidden lg:col-span-4 lg:max-h-[790px]">
+        <aside className="flex flex-col rounded-2xl border border-slate-800/80 bg-[#0E1729] overflow-hidden lg:col-span-4 lg:max-h-[850px]">
           {/* Sidebar Tabs */}
           <div className="grid grid-cols-3 border-b border-slate-800 bg-[#0A1222] p-1.5 gap-1">
             <button
@@ -1204,8 +1631,8 @@ export function WindowSeatApp({ initialUser }: WindowSeatAppProps) {
                     Corridor Landmarks
                   </h2>
                   <p className="text-[11px] text-slate-400">
-                    Showing sights within 260 km of {activeFlight.origin.code}→
-                    {activeFlight.destination.code}
+                    Showing sights within 260 km of {activeInstance.originIata}→
+                    {mapDestination.code}
                   </p>
                 </div>
                 <button
@@ -1217,7 +1644,9 @@ export function WindowSeatApp({ initialUser }: WindowSeatAppProps) {
                       : "border-slate-700 bg-[#070D19] text-slate-400 hover:text-slate-200"
                   }`}
                 >
-                  {filterWindowOnly ? `${seatSide === "left" ? "Left" : "Right"} Only` : "All Sides"}
+                  {filterWindowOnly
+                    ? `${seatSide === "left" ? "Left" : "Right"} Only`
+                    : "All Sides"}
                 </button>
               </div>
 
@@ -1343,7 +1772,7 @@ export function WindowSeatApp({ initialUser }: WindowSeatAppProps) {
                   <span className="text-slate-200 font-medium">
                     {seatSide === "left" ? "Left (A)" : "Right (F)"} window
                   </span>{" "}
-                  on {activeFlight.flightNumber}. Once generated, it caches
+                  on {activeInstance.operating.display}. Once generated, it caches
                   inside your offline flight pack for zero-internet reading.
                 </p>
               </div>
@@ -1415,7 +1844,7 @@ export function WindowSeatApp({ initialUser }: WindowSeatAppProps) {
                 <div className="rounded-xl border border-slate-700/70 bg-[#070D19] p-4 space-y-2 animate-fade-up">
                   <div className="flex items-center justify-between text-[11px] font-mono text-sky-400">
                     <span>
-                      {activeFlight.flightNumber} · {seatSide.toUpperCase()} WINDOW
+                      {activeInstance.operating.display} · {seatSide.toUpperCase()} WINDOW
                     </span>
                     {activeOfflinePack && (
                       <span className="text-emerald-400">Cached Offline</span>
@@ -1469,18 +1898,22 @@ export function WindowSeatApp({ initialUser }: WindowSeatAppProps) {
                         <button
                           type="button"
                           onClick={() => {
-                            loadResolvedFlight(
-                              {
-                                flightNumber: pack.flightNumber,
-                                airlineName: pack.airlineName,
-                                origin: pack.origin,
-                                destination: pack.destination,
-                                durationMinutes: pack.durationMinutes,
-                                aircraft: pack.aircraft,
-                                isExactScheduleMatch: true,
-                              },
-                              pack.aiBrief
-                            );
+                            const custom =
+                              flightLookupEngine.createCustomRouteInstance(
+                                pack.flightNumber,
+                                pack.origin.code,
+                                pack.destination.code
+                              );
+                            if (custom) {
+                              lockOntoFlightInstance(
+                                {
+                                  ...custom,
+                                  instanceId: pack.instanceId ?? pack.id,
+                                  durationMinutes: pack.durationMinutes,
+                                },
+                                pack.aiBrief
+                              );
+                            }
                             setSeatSide(pack.seatSide);
                             setActiveTab("window");
                           }}
@@ -1552,32 +1985,22 @@ export function WindowSeatApp({ initialUser }: WindowSeatAppProps) {
                         <button
                           type="button"
                           onClick={() => {
-                            loadResolvedFlight(
-                              {
-                                flightNumber: cf.flight_number,
-                                airlineName: cf.airline_name,
-                                origin: {
-                                  code: cf.origin_code,
-                                  name: cf.origin_name,
-                                  city: cf.origin_name,
-                                  country: "",
-                                  lat: cf.origin_lat,
-                                  lng: cf.origin_lng,
+                            const custom =
+                              flightLookupEngine.createCustomRouteInstance(
+                                cf.flight_number,
+                                cf.origin_code,
+                                cf.destination_code
+                              );
+                            if (custom) {
+                              lockOntoFlightInstance(
+                                {
+                                  ...custom,
+                                  instanceId: cf.instance_id ?? custom.instanceId,
+                                  durationMinutes: cf.duration_minutes,
                                 },
-                                destination: {
-                                  code: cf.destination_code,
-                                  name: cf.destination_name,
-                                  city: cf.destination_name,
-                                  country: "",
-                                  lat: cf.destination_lat,
-                                  lng: cf.destination_lng,
-                                },
-                                durationMinutes: cf.duration_minutes,
-                                aircraft: "Commercial Jet",
-                                isExactScheduleMatch: true,
-                              },
-                              cf.ai_brief
-                            );
+                                cf.ai_brief
+                              );
+                            }
                             setSeatSide(cf.seat_side === "right" ? "right" : "left");
                             setActiveTab("window");
                           }}

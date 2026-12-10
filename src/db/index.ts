@@ -44,9 +44,14 @@ export async function ensureSchema(): Promise<void> {
         seat_side TEXT NOT NULL DEFAULT 'left',
         departure_iso TEXT,
         ai_brief TEXT,
+        instance_id TEXT,
         created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
         updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
       )
+    `;
+    await sql`
+      ALTER TABLE public.saved_flights
+        ADD COLUMN IF NOT EXISTS instance_id TEXT
     `;
     await sql`
       CREATE INDEX IF NOT EXISTS idx_saved_flights_user_updated

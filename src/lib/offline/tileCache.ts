@@ -10,6 +10,7 @@ const PACK_STORE = "packs";
 
 export interface OfflineFlightPack {
   id: string;
+  instanceId?: string;
   flightNumber: string;
   airlineName: string;
   aircraft: string;

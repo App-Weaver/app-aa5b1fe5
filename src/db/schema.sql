@@ -18,9 +18,12 @@ CREATE TABLE IF NOT EXISTS public.saved_flights (
   seat_side TEXT NOT NULL DEFAULT 'left',
   departure_iso TEXT,
   ai_brief TEXT,
+  instance_id TEXT,
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+
+ALTER TABLE public.saved_flights ADD COLUMN IF NOT EXISTS instance_id TEXT;
 
 CREATE INDEX IF NOT EXISTS idx_saved_flights_user_updated
   ON public.saved_flights (user_id, updated_at DESC);
