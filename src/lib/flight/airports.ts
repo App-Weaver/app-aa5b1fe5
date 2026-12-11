@@ -23,6 +23,7 @@ export const AIRPORTS: Airport[] = [
   { code: "MIA", name: "Miami Intl", city: "Miami", country: "USA", lat: 25.7959, lng: -80.287, ianaTimezone: "America/New_York" },
   { code: "MCO", name: "Orlando Intl", city: "Orlando", country: "USA", lat: 28.4312, lng: -81.3081, ianaTimezone: "America/New_York" },
   { code: "DTW", name: "Detroit Metropolitan", city: "Detroit", country: "USA", lat: 42.2162, lng: -83.3554, ianaTimezone: "America/Detroit" },
+  { code: "IND", name: "Indianapolis Intl", city: "Indianapolis", country: "USA", lat: 39.7173, lng: -86.2944, ianaTimezone: "America/Indiana/Indianapolis" },
   { code: "BOS", name: "Logan Intl", city: "Boston", country: "USA", lat: 42.3656, lng: -71.0096, ianaTimezone: "America/New_York" },
   { code: "IAD", name: "Washington Dulles Intl", city: "Washington", country: "USA", lat: 38.9531, lng: -77.4565, ianaTimezone: "America/New_York" },
   { code: "LAS", name: "Harry Reid Intl", city: "Las Vegas", country: "USA", lat: 36.084, lng: -115.1537, ianaTimezone: "America/Los_Angeles" },
