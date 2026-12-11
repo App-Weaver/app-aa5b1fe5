@@ -84,6 +84,7 @@ const OfflineSatelliteMap = dynamic(() => import("./OfflineSatelliteMap"), {
 
 interface WindowSeatAppProps {
   initialUser: AuthenticatedUser | null;
+  initialAeroApiConfigured?: boolean;
 }
 
 type SidebarTab = "window" | "ai" | "saved";
@@ -173,7 +174,10 @@ function getDefaultInitialInstance(): FlightInstance {
   return flightLookupEngine.createCustomRouteInstance("DL 405", "JFK", "LAX")!;
 }
 
-export function WindowSeatApp({ initialUser }: WindowSeatAppProps) {
+export function WindowSeatApp({
+  initialUser,
+  initialAeroApiConfigured = false,
+}: WindowSeatAppProps) {
   // Auth state
   const sessionHook = authClient.useSession();
   const [serverUser, setServerUser] = useState<AuthenticatedUser | null>(initialUser);
@@ -209,6 +213,10 @@ export function WindowSeatApp({ initialUser }: WindowSeatAppProps) {
     null
   );
   const [lookupError, setLookupError] = useState<string | null>(null);
+  const [aeroApiConfigured, setAeroApiConfigured] = useState<boolean>(
+    initialAeroApiConfigured
+  );
+  const [dismissedSetupBanner, setDismissedSetupBanner] = useState(false);
   const [lookupMeta, setLookupMeta] = useState<{
     retriedAdjacentDates?: boolean;
     ttlSeconds?: number;
@@ -430,7 +438,11 @@ export function WindowSeatApp({ initialUser }: WindowSeatAppProps) {
       lastRefreshedUtc: new Date().toISOString(),
     });
     setSelectedLandmarkId(null);
-    setProgress(0.38);
+    if (typeof inst.progressPercent === "number" && Number.isFinite(inst.progressPercent)) {
+      setProgress(Math.max(0, Math.min(1, inst.progressPercent / 100)));
+    } else {
+      setProgress(0.38);
+    }
 
     const matchingPack = offlinePacks.find(
       (p) => p.id === inst.instanceId || p.instanceId === inst.instanceId
@@ -465,6 +477,9 @@ export function WindowSeatApp({ initialUser }: WindowSeatAppProps) {
         if (opts?.destination) params.set("destination", opts.destination);
         const res = await fetch(`/api/flights/discover?${params.toString()}`);
         result = (await res.json()) as FlightDiscoveryResult;
+        if (typeof result.aeroApiConfigured === "boolean") {
+          setAeroApiConfigured(result.aeroApiConfigured);
+        }
       }
 
       if (result.status === "not_found") {
@@ -530,15 +545,27 @@ export function WindowSeatApp({ initialUser }: WindowSeatAppProps) {
       const res = await fetch(
         `/api/flights/instance/${encodeURIComponent(activeInstance.instanceId)}`
       );
-      if (res.ok) {
-        const data = (await res.json()) as InstanceRefreshResult;
-        if (data.flight) {
-          setActiveInstance(data.flight);
-          setLookupMeta({
-            ttlSeconds: data.policy?.ttlSeconds,
-            lastRefreshedUtc: data.fetchedAtUtc,
-          });
+      const data = (await res.json().catch(() => ({}))) as InstanceRefreshResult & {
+        error?: string;
+      };
+      if (typeof data.aeroApiConfigured === "boolean") {
+        setAeroApiConfigured(data.aeroApiConfigured);
+      }
+      if (res.ok && data.flight) {
+        setActiveInstance(data.flight);
+        if (
+          typeof data.flight.progressPercent === "number" &&
+          Number.isFinite(data.flight.progressPercent)
+        ) {
+          setProgress(Math.max(0, Math.min(1, data.flight.progressPercent / 100)));
         }
+        setLookupMeta({
+          ttlSeconds: data.policy?.ttlSeconds,
+          lastRefreshedUtc: data.fetchedAtUtc,
+        });
+        setLookupError(null);
+      } else if (data.providerError?.message) {
+        setLookupError(data.providerError.message);
       }
     } finally {
       setRefreshingInstance(false);
@@ -754,6 +781,24 @@ export function WindowSeatApp({ initialUser }: WindowSeatAppProps) {
                 <span className="hidden sm:inline-flex items-center rounded-full border border-sky-500/30 bg-sky-500/10 px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wider text-sky-300">
                   Offline Satellite
                 </span>
+                {aeroApiConfigured ? (
+                  <span
+                    title="Connected to live FlightAware AeroAPI v4"
+                    className="hidden md:inline-flex items-center gap-1.5 rounded-full border border-emerald-500/35 bg-emerald-500/10 px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wider text-emerald-300"
+                  >
+                    <span className="h-1.5 w-1.5 rounded-full bg-emerald-400 animate-pulse" />
+                    FlightAware Live
+                  </span>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => setDismissedSetupBanner(false)}
+                    title="Add FLIGHTAWARE_API_KEY in Variables to enable live global flight data"
+                    className="hidden md:inline-flex items-center gap-1 rounded-full border border-amber-500/40 bg-amber-500/10 px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wider text-amber-300 hover:bg-amber-500/20 btn-interactive"
+                  >
+                    AeroAPI Key Needed
+                  </button>
+                )}
               </div>
               <p className="hidden md:block text-[11px] text-slate-400">
                 Identify what&apos;s outside your airplane window with zero internet
@@ -925,6 +970,29 @@ export function WindowSeatApp({ initialUser }: WindowSeatAppProps) {
               </div>
             </div>
           </div>
+
+          {/* FlightAware AeroAPI Setup Banner (shown when FLIGHTAWARE_API_KEY is unset) */}
+          {!aeroApiConfigured && !dismissedSetupBanner && (
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-500/35 bg-amber-500/10 px-3.5 py-2 text-xs text-amber-100 animate-fade-up">
+              <div className="flex items-center gap-2">
+                <Radio className="h-4 w-4 shrink-0 text-amber-400" />
+                <span>
+                  <strong className="font-semibold text-amber-200">
+                    Live FlightAware AeroAPI not configured:
+                  </strong>{" "}
+                  Add <code className="rounded bg-amber-950/70 px-1.5 py-0.5 font-mono text-[11px] text-amber-200">FLIGHTAWARE_API_KEY</code> in your app Variables to search live global flights. Built-in demo flights and custom routes remain available now.
+                </span>
+              </div>
+              <button
+                type="button"
+                onClick={() => setDismissedSetupBanner(true)}
+                aria-label="Dismiss FlightAware setup notice"
+                className="rounded-lg p-1 text-amber-300 hover:bg-amber-500/20"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+            </div>
+          )}
 
           {/* Discovery Error / Not Found Banner */}
           {lookupError && (
@@ -1128,6 +1196,11 @@ export function WindowSeatApp({ initialUser }: WindowSeatAppProps) {
                 >
                   {activeInstance.flightStatus}
                 </span>
+                {activeInstance.dataSource === "aeroapi" && (
+                  <span className="inline-flex items-center gap-1 rounded-md border border-emerald-500/35 bg-emerald-500/10 px-2 py-0.5 text-[10px] font-semibold uppercase text-emerald-300">
+                    FlightAware
+                  </span>
+                )}
                 <span className="font-mono text-xs text-slate-200 font-semibold">
                   {activeInstance.originIata} → {activeInstance.destinationIata}
                   {activeInstance.divertedToIata && (

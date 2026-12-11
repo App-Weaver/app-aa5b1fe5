@@ -58,9 +58,18 @@ export interface FlightInstance {
   durationMinutes: number;
   flightStatus: FlightStatus;
   times: FlightTimes;
+  /** Optional 0-100 progress percentage from live FlightAware AeroAPI telemetry. */
+  progressPercent?: number | null;
+  /** Source of flight data ("aeroapi" for live FlightAware or "catalog" for built-in fallback). */
+  dataSource?: "aeroapi" | "catalog";
   legNumber?: number;
   totalLegs?: number;
   statusNote?: string;
+}
+
+export interface FlightProviderError {
+  code: "unauthorized" | "rate_limited" | "upstream_error";
+  message: string;
 }
 
 export type FlightDiscoveryResult =
@@ -71,6 +80,9 @@ export type FlightDiscoveryResult =
       searchedDates: string[];
       cacheHit: boolean;
       cacheTtlSeconds: number;
+      dataSource?: "aeroapi" | "catalog";
+      aeroApiConfigured?: boolean;
+      providerError?: FlightProviderError;
     }
   | {
       status: "resolved";
@@ -80,6 +92,8 @@ export type FlightDiscoveryResult =
       retriedAdjacentDates: boolean;
       cacheHit: boolean;
       cacheTtlSeconds: number;
+      dataSource?: "aeroapi" | "catalog";
+      aeroApiConfigured?: boolean;
     }
   | {
       status: "ambiguous";
@@ -89,6 +103,8 @@ export type FlightDiscoveryResult =
       retriedAdjacentDates: boolean;
       cacheHit: boolean;
       cacheTtlSeconds: number;
+      dataSource?: "aeroapi" | "catalog";
+      aeroApiConfigured?: boolean;
     };
 
 export interface FlightDiscoveryQuery {
@@ -104,6 +120,9 @@ export interface InstanceRefreshResult {
   cacheHit: boolean;
   policy: InstanceCachePolicy | null;
   fetchedAtUtc: string;
+  dataSource?: "aeroapi" | "catalog";
+  aeroApiConfigured?: boolean;
+  providerError?: FlightProviderError;
 }
 
 /**

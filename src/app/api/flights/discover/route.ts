@@ -1,4 +1,5 @@
 import { NextResponse } from "next/server";
+import { getAeroApiClient, isAeroApiConfigured } from "@/lib/flight/aeroapi";
 import { flightLookupEngine } from "@/lib/flight/lookup";
 
 export async function GET(request: Request) {
@@ -8,17 +9,40 @@ export async function GET(request: Request) {
   const originIata = searchParams.get("origin") ?? undefined;
   const destinationIata = searchParams.get("destination") ?? undefined;
 
-  const result = flightLookupEngine.discover({
+  const aeroClient = getAeroApiClient();
+  if (aeroClient) {
+    const result = await aeroClient.discover({
+      flightNumber,
+      date,
+      originIata,
+      destinationIata,
+    });
+
+    return NextResponse.json(result, {
+      status: 200,
+      headers: {
+        "Cache-Control": `private, max-age=${result.cacheTtlSeconds}`,
+      },
+    });
+  }
+
+  const fallback = flightLookupEngine.discover({
     flightNumber,
     date,
     originIata,
     destinationIata,
   });
 
-  return NextResponse.json(result, {
+  const payload = {
+    ...fallback,
+    dataSource: "catalog" as const,
+    aeroApiConfigured: isAeroApiConfigured(),
+  };
+
+  return NextResponse.json(payload, {
     status: 200,
     headers: {
-      "Cache-Control": `private, max-age=${result.cacheTtlSeconds}`,
+      "Cache-Control": `private, max-age=${fallback.cacheTtlSeconds}`,
     },
   });
 }
