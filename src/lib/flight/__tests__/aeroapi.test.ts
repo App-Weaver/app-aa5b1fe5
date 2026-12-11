@@ -126,6 +126,9 @@ test("AeroAPI codeshare resolution & fa_flight_id diversion preservation", async
   const mockFetch: typeof fetch = async (input) => {
     const url = String(input);
     if (phase === "discover") {
+      if (url.includes("/flights/UAL8812")) {
+        return makeJsonResponse({ flights: [] });
+      }
       assert.ok(url.includes("/flights/UA8812"));
       return makeJsonResponse({ flights: [baseFlight] });
     }
@@ -273,4 +276,104 @@ test("AeroAPI multi-leg ambiguity, unknown airport lookup, and 401/429 error han
   const rateRes = await rateClient.discover({ flightNumber: "DL 405" });
   assert.equal(rateRes.status, "not_found");
   assert.equal(rateRes.providerError?.code, "rate_limited");
+});
+
+test("AeroAPI F92346 / FFT2346 discovery avoids invalid start/end 400s and supports future /schedules", async () => {
+  const fixedNow = Date.parse("2026-12-11T17:56:00.123Z");
+  const seenUrls: string[] = [];
+
+  const mockFetch: typeof fetch = async (input) => {
+    const url = String(input);
+    seenUrls.push(url);
+
+    // Ensure no millisecond timestamps are ever sent to AeroAPI v4
+    assert.ok(!url.includes(".123Z"), `Unexpected millisecond timestamp in URL: ${url}`);
+
+    if (url.includes("/flights/FFT2346")) {
+      // Without date filter, start/end should be omitted to avoid 48h future ceiling 400s
+      const parsedUrl = new URL(url);
+      assert.equal(parsedUrl.searchParams.get("start"), null);
+      assert.equal(parsedUrl.searchParams.get("end"), null);
+      return makeJsonResponse({
+        flights: [
+          {
+            ident: "FFT2346",
+            ident_icao: "FFT2346",
+            ident_iata: "F92346",
+            fa_flight_id: "FFT2346-1797000000-airline-0234",
+            operator_icao: "FFT",
+            operator_iata: "F9",
+            flight_number: "2346",
+            origin: { code_iata: "IND", code_icao: "KIND", timezone: "America/Indiana/Indianapolis" },
+            destination: { code_iata: "DEN", code_icao: "KDEN", timezone: "America/Denver" },
+            scheduled_out: "2026-12-11T21:00:00Z",
+            scheduled_in: "2026-12-12T00:15:00Z",
+            status: "Scheduled",
+            aircraft_type: "A21N",
+          },
+        ],
+      });
+    }
+
+    if (url.includes("/schedules/")) {
+      assert.ok(url.includes("airline=FFT"));
+      assert.ok(url.includes("flight_number=2346"));
+      return makeJsonResponse({
+        scheduled: [
+          {
+            ident: "FFT2346",
+            ident_icao: "FFT2346",
+            ident_iata: "F92346",
+            origin_iata: "IND",
+            origin_icao: "KIND",
+            destination_iata: "DEN",
+            destination_icao: "KDEN",
+            scheduled_out: "2026-12-16T21:00:00Z",
+            scheduled_in: "2026-12-17T00:15:00Z",
+            aircraft_type: "A21N",
+          },
+        ],
+      });
+    }
+
+    return makeJsonResponse({ flights: [] });
+  };
+
+  const client = new FlightAwareAeroApiClient({
+    apiKey: "test-key",
+    fetchFn: mockFetch,
+    nowFn: () => fixedNow,
+  });
+
+  // 1. Live lookup for F92346 (resolves via FFT2346)
+  const liveRes = await client.discover({ flightNumber: "F92346" });
+  assert.equal(liveRes.status, "resolved");
+  assert.equal(liveRes.flight.originIata, "IND");
+  assert.equal(liveRes.flight.destinationIata, "DEN");
+  assert.equal(liveRes.flight.atcCallsign, "FFT2346");
+
+  // 2. Future date lookup (>48h out) for FFT2346 uses /schedules fallback
+  const futureRes = await client.discover({
+    flightNumber: "FFT2346",
+    date: "2026-12-16",
+  });
+  assert.equal(futureRes.status, "resolved");
+  assert.equal(futureRes.flight.originLocalDate, "2026-12-16");
+  assert.equal(futureRes.flight.originIata, "IND");
+  assert.equal(futureRes.flight.destinationIata, "DEN");
+
+  // 3. HTTP 400 is surfaced as providerError instead of silently returning empty not_found
+  const badReqClient = new FlightAwareAeroApiClient({
+    apiKey: "test-key",
+    fetchFn: async () =>
+      makeJsonResponse(
+        { title: "Invalid Argument", detail: "end cannot be more than 2 days in the future" },
+        400
+      ),
+    nowFn: () => fixedNow,
+  });
+  const errRes = await badReqClient.discover({ flightNumber: "F92346" });
+  assert.equal(errRes.status, "not_found");
+  assert.equal(errRes.providerError?.code, "upstream_error");
+  assert.ok(errRes.reason.includes("end cannot be more than 2 days in the future"));
 });

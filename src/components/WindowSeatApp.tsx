@@ -519,8 +519,6 @@ export function WindowSeatApp({
     e.preventDefault();
     runDiscovery(flightInput, {
       date: dateInput || undefined,
-      origin: showCustomRoute ? customOrigin : undefined,
-      destination: showCustomRoute ? customDest : undefined,
     });
   }
 

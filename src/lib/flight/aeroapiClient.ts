@@ -78,6 +78,33 @@ export interface AeroApiFlightsResponse {
   num_pages?: number;
 }
 
+export interface AeroApiScheduledFlight {
+  ident?: string | null;
+  ident_icao?: string | null;
+  ident_iata?: string | null;
+  actual_ident?: string | null;
+  actual_ident_icao?: string | null;
+  actual_ident_iata?: string | null;
+  fa_flight_id?: string | null;
+  origin?: string | null;
+  origin_icao?: string | null;
+  origin_iata?: string | null;
+  origin_lid?: string | null;
+  destination?: string | null;
+  destination_icao?: string | null;
+  destination_iata?: string | null;
+  destination_lid?: string | null;
+  scheduled_out?: string | null;
+  scheduled_in?: string | null;
+  aircraft_type?: string | null;
+}
+
+export interface AeroApiSchedulesResponse {
+  scheduled?: AeroApiScheduledFlight[];
+  links?: { next?: string | null } | null;
+  num_pages?: number;
+}
+
 export interface AeroApiAirportDetail {
   airport_code?: string;
   code_icao?: string | null;
@@ -98,6 +125,12 @@ export interface AeroApiClientOptions {
 }
 
 const AIRPORT_CACHE_TTL_SECONDS = 24 * 60 * 60;
+const NOT_FOUND_CACHE_TTL_SECONDS = 30;
+
+/** Formats a UTC timestamp in strict ISO-8601 seconds format (no milliseconds) for AeroAPI v4. */
+export function formatAeroApiIsoUtc(ms: number): string {
+  return new Date(ms).toISOString().replace(/\.\d{3}Z$/, "Z");
+}
 
 function mapAeroApiStatus(flight: AeroApiFlight): FlightStatus {
   if (flight.cancelled) return "cancelled";
@@ -174,12 +207,10 @@ function deriveOperatingIdentity(flight: AeroApiFlight): FlightCarrierIdentity {
     (parsedIdentIata?.ok ? parsedIdentIata.value : null) ??
     (parsedIdent.ok ? parsedIdent.value : null);
 
-  const iata =
-    flight.operator_iata ?? bestParsed?.iata ?? null;
+  const iata = flight.operator_iata ?? bestParsed?.iata ?? null;
   const icao =
     flight.operator_icao ?? flight.operator ?? bestParsed?.icao ?? null;
-  const number =
-    flight.flight_number ?? bestParsed?.number ?? "0";
+  const number = flight.flight_number ?? bestParsed?.number ?? "0";
   const suffix = bestParsed?.suffix ?? null;
 
   return buildIdentityFromParts(iata, icao, number, suffix);
@@ -216,7 +247,14 @@ function deriveMarketingIdentity(
   return operating;
 }
 
-function estimateDurationMinutes(flight: AeroApiFlight, origin: Airport, destination: Airport): number {
+function estimateDurationMinutes(
+  flight: Pick<
+    AeroApiFlight,
+    "filed_ete" | "scheduled_out" | "scheduled_off" | "estimated_out" | "scheduled_in" | "scheduled_on" | "estimated_in"
+  >,
+  origin: Airport,
+  destination: Airport
+): number {
   if (typeof flight.filed_ete === "number" && flight.filed_ete > 0) {
     return Math.max(15, Math.round(flight.filed_ete / 60));
   }
@@ -230,7 +268,6 @@ function estimateDurationMinutes(flight: AeroApiFlight, origin: Airport, destina
     }
   }
 
-  // Fallback rough estimate from great-circle distance (~820 km/h + 30m taxi/climb)
   const toRad = (deg: number) => (deg * Math.PI) / 180;
   const dLat = toRad(destination.lat - origin.lat);
   const dLng = toRad(destination.lng - origin.lng);
@@ -270,7 +307,9 @@ export class FlightAwareAeroApiClient {
   private async requestJson<T>(
     path: string,
     params?: Record<string, string | undefined>
-  ): Promise<{ ok: true; data: T } | { ok: false; status: number; error: FlightProviderError }> {
+  ): Promise<
+    { ok: true; data: T } | { ok: false; status: number; error: FlightProviderError }
+  > {
     const url = new URL(`${this.baseUrl}${path}`);
     if (params) {
       for (const [k, v] of Object.entries(params)) {
@@ -296,7 +335,8 @@ export class FlightAwareAeroApiClient {
         status: 503,
         error: {
           code: "upstream_error",
-          message: "Could not reach FlightAware AeroAPI. Check your connection and try again.",
+          message:
+            "Could not reach FlightAware AeroAPI. Check your connection and try again.",
         },
       };
     }
@@ -325,20 +365,32 @@ export class FlightAwareAeroApiClient {
       };
     }
 
-    if (response.status === 404 || response.status === 400) {
+    if (response.status === 404) {
       return {
         ok: true,
-        data: { flights: [] } as unknown as T,
+        data: { flights: [], scheduled: [] } as unknown as T,
       };
     }
 
     if (!response.ok) {
+      let detail = "";
+      try {
+        const errBody = (await response.json()) as {
+          title?: string;
+          detail?: string;
+        };
+        detail = errBody.detail || errBody.title || "";
+      } catch {
+        // ignore parse failure
+      }
       return {
         ok: false,
         status: response.status,
         error: {
           code: "upstream_error",
-          message: `FlightAware AeroAPI returned HTTP ${response.status}.`,
+          message: detail
+            ? `FlightAware AeroAPI error (${response.status}): ${detail}`
+            : `FlightAware AeroAPI returned HTTP ${response.status}.`,
         },
       };
     }
@@ -363,8 +415,8 @@ export class FlightAwareAeroApiClient {
   ): Promise<Airport | null> {
     if (!ref) return null;
     const iata = ref.code_iata?.trim().toUpperCase() || null;
-    const lookupCode = iata || ref.code_icao?.trim().toUpperCase() || ref.code?.trim().toUpperCase();
-    if (!lookupCode) return null;
+    const icao = ref.code_icao?.trim().toUpperCase() || null;
+    const fallbackCode = ref.code?.trim().toUpperCase() || null;
 
     if (iata && AIRPORT_MAP[iata]) {
       return {
@@ -373,11 +425,18 @@ export class FlightAwareAeroApiClient {
       };
     }
 
-    const cached = this.airportCache.get(lookupCode);
-    if (cached) return cached.value;
+    const cacheKeys = [icao, iata, fallbackCode].filter(Boolean) as string[];
+    if (cacheKeys.length === 0) return null;
 
+    for (const key of cacheKeys) {
+      const cached = this.airportCache.get(key);
+      if (cached) return cached.value;
+    }
+
+    // AeroAPI v4 /airports/{id} prefers ICAO airport codes (e.g. KIND, KDEN)
+    const primaryCode = icao || iata || fallbackCode!;
     const airportRes = await this.requestJson<AeroApiAirportDetail>(
-      `/airports/${encodeURIComponent(lookupCode)}`
+      `/airports/${encodeURIComponent(primaryCode)}`
     );
 
     if (
@@ -386,15 +445,17 @@ export class FlightAwareAeroApiClient {
       typeof airportRes.data.longitude === "number"
     ) {
       const resolved: Airport = {
-        code: (airportRes.data.code_iata || iata || lookupCode).toUpperCase(),
-        name: airportRes.data.name || ref.name || `${lookupCode} Airport`,
-        city: airportRes.data.city || ref.city || lookupCode,
+        code: (airportRes.data.code_iata || iata || primaryCode).toUpperCase(),
+        name: airportRes.data.name || ref.name || `${primaryCode} Airport`,
+        city: airportRes.data.city || ref.city || primaryCode,
         country: airportRes.data.country_code || "",
         lat: airportRes.data.latitude,
         lng: airportRes.data.longitude,
         ianaTimezone: airportRes.data.timezone || ref.timezone || "UTC",
       };
-      this.airportCache.set(lookupCode, resolved, AIRPORT_CACHE_TTL_SECONDS);
+      for (const key of cacheKeys) {
+        this.airportCache.set(key, resolved, AIRPORT_CACHE_TTL_SECONDS);
+      }
       return resolved;
     }
 
@@ -424,10 +485,13 @@ export class FlightAwareAeroApiClient {
     const isCodeshare =
       marketing.iata !== operating.iata || marketing.number !== operating.number;
 
-    const atcCallsign =
-      (aero.atc_ident || aero.ident_icao || `${operating.icao}${operating.number}${operating.suffix ?? ""}`)
-        .trim()
-        .toUpperCase();
+    const atcCallsign = (
+      aero.atc_ident ||
+      aero.ident_icao ||
+      `${operating.icao}${operating.number}${operating.suffix ?? ""}`
+    )
+      .trim()
+      .toUpperCase();
 
     const status = mapAeroApiStatus(aero);
 
@@ -520,6 +584,152 @@ export class FlightAwareAeroApiClient {
     };
   }
 
+  private async mapScheduledFlight(
+    sched: AeroApiScheduledFlight,
+    queriedDesignator: ParsedFlightDesignator
+  ): Promise<FlightInstance | null> {
+    const origin = await this.resolveAirport({
+      code: sched.origin,
+      code_icao: sched.origin_icao,
+      code_iata: sched.origin_iata,
+    });
+    const destination = await this.resolveAirport({
+      code: sched.destination,
+      code_icao: sched.destination_icao,
+      code_iata: sched.destination_iata,
+    });
+    if (!origin || !destination) return null;
+
+    const opIdentRaw =
+      sched.actual_ident_icao ||
+      sched.actual_ident_iata ||
+      sched.actual_ident ||
+      sched.ident_icao ||
+      sched.ident_iata ||
+      sched.ident ||
+      "";
+    const parsedOp = parseFlightDesignator(opIdentRaw);
+    const operating = parsedOp.ok
+      ? buildIdentityFromParts(
+          parsedOp.value.iata,
+          parsedOp.value.icao,
+          parsedOp.value.number,
+          parsedOp.value.suffix
+        )
+      : buildIdentityFromParts(
+          queriedDesignator.iata,
+          queriedDesignator.icao,
+          queriedDesignator.number,
+          queriedDesignator.suffix
+        );
+
+    const marketing = buildIdentityFromParts(
+      queriedDesignator.iata ?? operating.iata,
+      queriedDesignator.icao ?? operating.icao,
+      queriedDesignator.number,
+      queriedDesignator.suffix
+    );
+    const isCodeshare =
+      marketing.iata !== operating.iata || marketing.number !== operating.number;
+
+    const atcCallsign = `${operating.icao}${operating.number}${operating.suffix ?? ""}`;
+    const anchorIso = sched.scheduled_out ?? new Date(this.nowFn()).toISOString();
+    const originLocalDate = getLocalDateInTimezone(
+      new Date(anchorIso),
+      origin.ianaTimezone
+    );
+    const instanceId =
+      sched.fa_flight_id ||
+      `sched:${operating.icao}:${operating.number}${operating.suffix ?? ""}:${originLocalDate}:${origin.code}-${destination.code}`;
+
+    const durationMinutes = estimateDurationMinutes(
+      {
+        scheduled_out: sched.scheduled_out ?? null,
+        scheduled_in: sched.scheduled_in ?? null,
+      },
+      origin,
+      destination
+    );
+
+    return {
+      instanceId,
+      marketing,
+      operating,
+      atcCallsign,
+      isCodeshare,
+      originIata: origin.code,
+      originTimezone: origin.ianaTimezone,
+      origin,
+      destinationIata: destination.code,
+      destinationTimezone: destination.ianaTimezone,
+      destination,
+      divertedToIata: null,
+      divertedToTimezone: null,
+      divertedTo: null,
+      originLocalDate,
+      aircraft: sched.aircraft_type?.trim() || "Commercial Jet",
+      durationMinutes,
+      flightStatus: "scheduled",
+      times: {
+        gateOut: {
+          scheduled: sched.scheduled_out ?? null,
+          estimated: sched.scheduled_out ?? null,
+          actual: null,
+        },
+        runwayOff: { scheduled: null, estimated: null, actual: null },
+        runwayOn: { scheduled: null, estimated: null, actual: null },
+        gateIn: {
+          scheduled: sched.scheduled_in ?? null,
+          estimated: sched.scheduled_in ?? null,
+          actual: null,
+        },
+      },
+      progressPercent: null,
+      dataSource: "aeroapi",
+      statusNote: isCodeshare
+        ? `Scheduled · Operated by ${operating.airlineName} ${operating.display}`
+        : "Scheduled (FlightAware)",
+    };
+  }
+
+  private async fetchScheduledFallback(
+    parsed: ParsedFlightDesignator,
+    startDate: string,
+    endDate: string,
+    originFilter?: string,
+    destFilter?: string
+  ): Promise<FlightInstance[]> {
+    const airlineCode = parsed.icao ?? parsed.iata ?? parsed.inputCarrierCode;
+    const res = await this.requestJson<AeroApiSchedulesResponse>(
+      `/schedules/${encodeURIComponent(startDate)}/${encodeURIComponent(endDate)}`,
+      {
+        airline: airlineCode,
+        flight_number: parsed.number,
+        include_codeshares: "true",
+      }
+    );
+
+    if (!res.ok) return [];
+    const items = res.data.scheduled ?? [];
+    const mapped: FlightInstance[] = [];
+    const seen = new Set<string>();
+
+    for (const item of items) {
+      const origCode = (item.origin_iata || item.origin_icao || item.origin || "").toUpperCase();
+      const destCode = (item.destination_iata || item.destination_icao || item.destination || "").toUpperCase();
+      if (originFilter && origCode !== originFilter) continue;
+      if (destFilter && destCode !== destFilter) continue;
+
+      const inst = await this.mapScheduledFlight(item, parsed);
+      if (inst && !seen.has(inst.instanceId)) {
+        seen.add(inst.instanceId);
+        mapped.push(inst);
+      }
+    }
+
+    return mapped;
+  }
+
   /**
    * Discovers flights via FlightAware AeroAPI v4 using (carrier, number, date)
    * and returns the discriminated union contract: not_found | resolved | ambiguous.
@@ -563,76 +773,99 @@ export class FlightAwareAeroApiClient {
       };
     }
 
-    // Build UTC query window covering origin local dates across all timezones
-    let startUtc: string;
-    let endUtc: string;
     const nowMs = this.nowFn();
-    if (dateFilter) {
-      // Wide +/- 36h around target date so we can filter exact date and retry +/-1 day in one call
-      const prevDate = shiftDateString(dateFilter, -1);
-      const nextDate = shiftDateString(dateFilter, 2);
-      startUtc = `${prevDate}T00:00:00Z`;
-      endUtc = `${nextDate}T00:00:00Z`;
-    } else {
-      startUtc = new Date(nowMs - 36 * 60 * 60 * 1000).toISOString();
-      endUtc = new Date(nowMs + 48 * 60 * 60 * 1000).toISOString();
-    }
+    const utcToday = new Date(nowMs).toISOString().slice(0, 10);
 
-    // Prefer ICAO callsign if user entered ICAO, else IATA designator (with ICAO fallback if empty)
+    // Prefer ICAO callsign first (AeroAPI's native primary key, e.g. FFT2346),
+    // falling back to IATA designator (e.g. F92346 or codeshare UA8812).
+    const icaoIdent = parsed.icao
+      ? `${parsed.icao}${parsed.number}${parsed.suffix ?? ""}`
+      : null;
+    const iataIdent = parsed.iata
+      ? `${parsed.iata}${parsed.number}${parsed.suffix ?? ""}`
+      : null;
+
     const primaryIdent =
       parsed.inputCarrierType === "ICAO"
-        ? `${parsed.icao ?? parsed.inputCarrierCode}${parsed.number}${parsed.suffix ?? ""}`
-        : `${parsed.iata ?? parsed.inputCarrierCode}${parsed.number}${parsed.suffix ?? ""}`;
+        ? icaoIdent ?? `${parsed.inputCarrierCode}${parsed.number}${parsed.suffix ?? ""}`
+        : icaoIdent ?? iataIdent ?? `${parsed.inputCarrierCode}${parsed.number}${parsed.suffix ?? ""}`;
 
     const secondaryIdent =
-      parsed.inputCarrierType === "ICAO" && parsed.iata
-        ? `${parsed.iata}${parsed.number}${parsed.suffix ?? ""}`
-        : parsed.icao && `${parsed.icao}${parsed.number}${parsed.suffix ?? ""}` !== primaryIdent
-          ? `${parsed.icao}${parsed.number}${parsed.suffix ?? ""}`
+      primaryIdent === icaoIdent
+        ? iataIdent && iataIdent !== primaryIdent
+          ? iataIdent
+          : null
+        : icaoIdent && icaoIdent !== primaryIdent
+          ? icaoIdent
           : null;
 
-    let response = await this.requestJson<AeroApiFlightsResponse>(
-      `/flights/${encodeURIComponent(primaryIdent)}`,
-      {
-        ident_type: "designator",
-        start: startUtc,
-        end: endUtc,
-      }
-    );
+    // AeroAPI v4 /flights/{ident} only accepts dates within roughly [-10 days, +48 hours].
+    // Omitting start/end returns AeroAPI's full active window without risking HTTP 400.
+    const maxLiveEndMs = nowMs + 44 * 60 * 60 * 1000;
+    const minLiveStartMs = nowMs - 10 * 24 * 60 * 60 * 1000;
+    let shouldQueryLiveFlights = true;
+    let liveQueryParams: Record<string, string | undefined> = {
+      ident_type: "designator",
+    };
 
-    if (!response.ok) {
-      return {
-        status: "not_found",
-        reason: response.error.message,
-        parsed,
-        searchedDates: dateFilter ? [dateFilter] : [],
-        cacheHit: false,
-        cacheTtlSeconds: 60,
-        dataSource: "aeroapi",
-        aeroApiConfigured: true,
-        providerError: response.error,
-      };
-    }
-
-    let rawFlights = (response.data.flights ?? []).filter((f) => !f.position_only && f.fa_flight_id);
-
-    if (rawFlights.length === 0 && secondaryIdent) {
-      const fallbackRes = await this.requestJson<AeroApiFlightsResponse>(
-        `/flights/${encodeURIComponent(secondaryIdent)}`,
-        {
-          ident_type: "designator",
-          start: startUtc,
-          end: endUtc,
+    if (dateFilter) {
+      const targetStartMs = Date.parse(`${shiftDateString(dateFilter, -1)}T00:00:00Z`);
+      const targetEndMs = Date.parse(`${shiftDateString(dateFilter, 2)}T00:00:00Z`);
+      if (targetStartMs > maxLiveEndMs) {
+        // Requested date is >2 days in the future; go straight to /schedules
+        shouldQueryLiveFlights = false;
+      } else {
+        const clampedStart = Math.max(targetStartMs, minLiveStartMs);
+        const clampedEnd = Math.min(targetEndMs, maxLiveEndMs);
+        if (clampedEnd > clampedStart) {
+          liveQueryParams = {
+            ident_type: "designator",
+            start: formatAeroApiIsoUtc(clampedStart),
+            end: formatAeroApiIsoUtc(clampedEnd),
+          };
         }
-      );
-      if (fallbackRes.ok) {
-        rawFlights = (fallbackRes.data.flights ?? []).filter(
-          (f) => !f.position_only && f.fa_flight_id
-        );
       }
     }
 
-    // Pre-filter by origin/destination before resolving extra airports to save API calls
+    let rawFlights: AeroApiFlight[] = [];
+    if (shouldQueryLiveFlights) {
+      const response = await this.requestJson<AeroApiFlightsResponse>(
+        `/flights/${encodeURIComponent(primaryIdent)}`,
+        liveQueryParams
+      );
+
+      if (!response.ok) {
+        return {
+          status: "not_found",
+          reason: response.error.message,
+          parsed,
+          searchedDates: dateFilter ? [dateFilter] : [],
+          cacheHit: false,
+          cacheTtlSeconds: 0,
+          dataSource: "aeroapi",
+          aeroApiConfigured: true,
+          providerError: response.error,
+        };
+      }
+
+      rawFlights = (response.data.flights ?? []).filter(
+        (f) => !f.position_only && f.fa_flight_id
+      );
+
+      if (rawFlights.length === 0 && secondaryIdent) {
+        const fallbackRes = await this.requestJson<AeroApiFlightsResponse>(
+          `/flights/${encodeURIComponent(secondaryIdent)}`,
+          liveQueryParams
+        );
+        if (fallbackRes.ok) {
+          rawFlights = (fallbackRes.data.flights ?? []).filter(
+            (f) => !f.position_only && f.fa_flight_id
+          );
+        }
+      }
+    }
+
+    // Pre-filter by origin/destination before resolving extra airports
     const filteredRaw = rawFlights.filter((f) => {
       const origCode = extractAirportCode(f.origin);
       const destCode = extractAirportCode(f.destination);
@@ -656,6 +889,29 @@ export class FlightAwareAeroApiClient {
       }
     }
 
+    // Fallback to AeroAPI /schedules when /flights had no matches (e.g. future date >48h out)
+    if (mapped.length === 0) {
+      const schedStart = dateFilter
+        ? shiftDateString(dateFilter, -1)
+        : shiftDateString(utcToday, -1);
+      const schedEnd = dateFilter
+        ? shiftDateString(dateFilter, 2)
+        : shiftDateString(utcToday, 2);
+      const scheduledMatches = await this.fetchScheduledFallback(
+        parsed,
+        schedStart,
+        schedEnd,
+        originFilter,
+        destFilter
+      );
+      for (const inst of scheduledMatches) {
+        if (!seenIds.has(inst.instanceId)) {
+          seenIds.add(inst.instanceId);
+          mapped.push(inst);
+        }
+      }
+    }
+
     // Anchor dates to origin airport local date
     let candidates = mapped;
     let searchedDates: string[] = [];
@@ -667,7 +923,6 @@ export class FlightAwareAeroApiClient {
       if (exactMatches.length > 0) {
         candidates = exactMatches;
       } else {
-        // Retry +/- 1 day anchored to origin local date
         const prevDay = shiftDateString(dateFilter, -1);
         const nextDay = shiftDateString(dateFilter, 1);
         searchedDates = [prevDay, dateFilter, nextDay];
@@ -677,13 +932,12 @@ export class FlightAwareAeroApiClient {
         );
       }
     } else {
-      const utcToday = new Date(nowMs).toISOString().slice(0, 10);
       searchedDates = [
         shiftDateString(utcToday, -1),
         utcToday,
         shiftDateString(utcToday, 1),
       ];
-      candidates = mapped.filter((c) => {
+      const windowMatches = mapped.filter((c) => {
         const originToday = getLocalDateInTimezone(new Date(nowMs), c.originTimezone);
         const allowed = new Set([
           shiftDateString(originToday, -1),
@@ -692,6 +946,8 @@ export class FlightAwareAeroApiClient {
         ]);
         return allowed.has(c.originLocalDate);
       });
+      // If AeroAPI returned valid flights for this number just outside [yesterday..tomorrow], keep them instead of failing
+      candidates = windowMatches.length > 0 ? windowMatches : mapped;
     }
 
     // Cache every discovered instance by its immutable fa_flight_id with dynamic TTL
@@ -706,7 +962,6 @@ export class FlightAwareAeroApiClient {
       this.instanceCache.set(inst.instanceId, inst, policy.ttlSeconds);
     }
 
-    // Sort chronologically by scheduled departure
     candidates.sort((a, b) => {
       const ta = a.times.gateOut.scheduled ?? "";
       const tb = b.times.gateOut.scheduled ?? "";
@@ -723,11 +978,15 @@ export class FlightAwareAeroApiClient {
         parsed,
         searchedDates,
         cacheHit: false,
-        cacheTtlSeconds: DISCOVERY_CACHE_TTL_SECONDS,
+        cacheTtlSeconds: NOT_FOUND_CACHE_TTL_SECONDS,
         dataSource: "aeroapi",
         aeroApiConfigured: true,
       };
-    } else if (candidates.length === 1) {
+      this.discoveryCache.set(cacheKey, result, NOT_FOUND_CACHE_TTL_SECONDS);
+      return result;
+    }
+
+    if (candidates.length === 1) {
       result = {
         status: "resolved",
         flight: candidates[0],
@@ -786,6 +1045,26 @@ export class FlightAwareAeroApiClient {
       };
     }
 
+    // Synthetic future-schedule IDs don't have a live fa_flight_id yet
+    if (instanceId.startsWith("sched:")) {
+      return {
+        flight: cached?.value ?? null,
+        cacheHit: Boolean(cached),
+        policy: cached
+          ? computeInstanceCachePolicy(
+              {
+                flightStatus: cached.value.flightStatus,
+                scheduledDepartureUtc: cached.value.times.gateOut.scheduled,
+              },
+              nowMs
+            )
+          : null,
+        fetchedAtUtc: nowIso,
+        dataSource: "aeroapi",
+        aeroApiConfigured: true,
+      };
+    }
+
     const res = await this.requestJson<AeroApiFlightsResponse>(
       `/flights/${encodeURIComponent(instanceId)}`,
       { ident_type: "fa_flight_id" }
@@ -803,7 +1082,9 @@ export class FlightAwareAeroApiClient {
       };
     }
 
-    const raw = (res.data.flights ?? []).find((f) => f.fa_flight_id === instanceId) ?? res.data.flights?.[0];
+    const raw =
+      (res.data.flights ?? []).find((f) => f.fa_flight_id === instanceId) ??
+      res.data.flights?.[0];
     if (!raw) {
       return {
         flight: null,
