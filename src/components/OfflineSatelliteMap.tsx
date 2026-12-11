@@ -25,6 +25,7 @@ export interface OfflineSatelliteMapProps {
   airplaneMode: boolean;
   followAircraft: boolean;
   cacheVersion: number;
+  isFullscreen?: boolean;
 }
 
 function drawOfflineFallbackTile(
@@ -222,6 +223,7 @@ export default function OfflineSatelliteMap({
   airplaneMode,
   followAircraft,
   cacheVersion,
+  isFullscreen = false,
 }: OfflineSatelliteMapProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const mapRef = useRef<L.Map | null>(null);
@@ -255,7 +257,18 @@ export default function OfflineSatelliteMap({
     tileLayerRef.current = satelliteLayer;
     mapRef.current = map;
 
+    const resizeObserver =
+      typeof ResizeObserver !== "undefined"
+        ? new ResizeObserver(() => {
+            map.invalidateSize({ animate: false });
+          })
+        : null;
+    if (resizeObserver && containerRef.current) {
+      resizeObserver.observe(containerRef.current);
+    }
+
     return () => {
+      resizeObserver?.disconnect();
       map.remove();
       mapRef.current = null;
       tileLayerRef.current = null;
@@ -408,7 +421,13 @@ export default function OfflineSatelliteMap({
   }, [selectedLandmarkId, landmarks]);
 
   return (
-    <div className="relative h-full w-full overflow-hidden rounded-2xl border border-slate-800/80 bg-[#060B14]">
+    <div
+      className={`relative h-full w-full overflow-hidden bg-[#060B14] transition-all duration-200 ${
+        isFullscreen
+          ? "rounded-none border-0"
+          : "rounded-2xl border border-slate-800/80"
+      }`}
+    >
       <div ref={containerRef} className="h-full w-full" />
     </div>
   );

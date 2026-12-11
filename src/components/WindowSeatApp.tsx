@@ -35,6 +35,8 @@ import {
   Radio,
   ArrowRight,
   X,
+  Maximize2,
+  Minimize2,
 } from "lucide-react";
 import { AIRPORTS } from "@/lib/flight/airports";
 import {
@@ -236,6 +238,8 @@ export function WindowSeatApp({
   const [gpsOverride, setGpsOverride] = useState<{ lat: number; lng: number } | null>(null);
   const [gpsStatus, setGpsStatus] = useState<string | null>(null);
   const [followAircraft, setFollowAircraft] = useState(false);
+  const [isMapFullscreen, setIsMapFullscreen] = useState(false);
+  const mapContainerRef = useRef<HTMLDivElement | null>(null);
 
   // Offline & connectivity state
   const [isBrowserOnline, setIsBrowserOnline] = useState(true);
@@ -336,6 +340,58 @@ export function WindowSeatApp({
       window.removeEventListener("offline", onOffline);
     };
   }, []);
+
+  // Sync browser Fullscreen API & Escape key for full-screen map mode
+  useEffect(() => {
+    const onFullscreenChange = () => {
+      if (!document.fullscreenElement) {
+        setIsMapFullscreen(false);
+      }
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape" && isMapFullscreen) {
+        if (document.fullscreenElement) {
+          document.exitFullscreen().catch(() => undefined);
+        }
+        setIsMapFullscreen(false);
+      }
+    };
+
+    document.addEventListener("fullscreenchange", onFullscreenChange);
+    window.addEventListener("keydown", onKeyDown);
+
+    if (isMapFullscreen) {
+      document.body.style.overflow = "hidden";
+    } else {
+      document.body.style.overflow = "";
+    }
+
+    return () => {
+      document.removeEventListener("fullscreenchange", onFullscreenChange);
+      window.removeEventListener("keydown", onKeyDown);
+      document.body.style.overflow = "";
+    };
+  }, [isMapFullscreen]);
+
+  const toggleMapFullscreen = useCallback(async () => {
+    if (isMapFullscreen) {
+      if (document.fullscreenElement) {
+        await document.exitFullscreen().catch(() => undefined);
+      }
+      setIsMapFullscreen(false);
+      return;
+    }
+
+    setIsMapFullscreen(true);
+    const el = mapContainerRef.current;
+    if (el && typeof el.requestFullscreen === "function") {
+      try {
+        await el.requestFullscreen();
+      } catch {
+        // Fallback to viewport-fixed fullscreen overlay
+      }
+    }
+  }, [isMapFullscreen]);
 
   // Load IndexedDB offline packs & cache stats
   const refreshOfflineStorage = useCallback(async () => {
@@ -1335,7 +1391,14 @@ export function WindowSeatApp({
           </div>
 
           {/* Map Container with Floating Telemetry HUD */}
-          <div className="relative h-[440px] sm:h-[510px] lg:h-[540px] w-full animate-fade-in">
+          <div
+            ref={mapContainerRef}
+            className={
+              isMapFullscreen
+                ? "fixed inset-0 z-[1000] h-screen w-screen bg-[#060B14] animate-fade-in"
+                : "relative h-[440px] sm:h-[510px] lg:h-[540px] w-full animate-fade-in"
+            }
+          >
             <OfflineSatelliteMap
               origin={activeInstance.origin}
               destination={mapDestination}
@@ -1352,6 +1415,7 @@ export function WindowSeatApp({
               airplaneMode={effectiveOffline}
               followAircraft={followAircraft}
               cacheVersion={cacheVersion}
+              isFullscreen={isMapFullscreen}
             />
 
             {/* Top-Left Telemetry Overlay */}
@@ -1393,8 +1457,8 @@ export function WindowSeatApp({
               )}
             </div>
 
-            {/* Top-Right Follow Aircraft Button */}
-            <div className="absolute right-3 top-3 z-[500] flex flex-col gap-2">
+            {/* Top-Right Map Controls (Follow Plane & Full Screen) */}
+            <div className="absolute right-3 top-3 z-[500] flex items-center gap-2">
               <button
                 type="button"
                 onClick={() => setFollowAircraft((v) => !v)}
@@ -1409,7 +1473,78 @@ export function WindowSeatApp({
                   {followAircraft ? "Following Plane" : "Follow Plane"}
                 </span>
               </button>
+
+              <button
+                type="button"
+                onClick={toggleMapFullscreen}
+                aria-label={isMapFullscreen ? "Exit full screen map" : "View map full screen"}
+                title={isMapFullscreen ? "Exit Full Screen (Esc)" : "Full Screen Map"}
+                className={`flex items-center gap-1.5 rounded-xl border px-3 py-2 text-xs font-medium backdrop-blur-md shadow-lg btn-interactive ${
+                  isMapFullscreen
+                    ? "border-sky-400/60 bg-sky-500/25 text-sky-100"
+                    : "border-slate-700/70 bg-[#070D19]/88 text-slate-300 hover:border-slate-600"
+                }`}
+              >
+                {isMapFullscreen ? (
+                  <>
+                    <Minimize2 className="h-3.5 w-3.5" />
+                    <span className="hidden sm:inline">Exit Full Screen</span>
+                  </>
+                ) : (
+                  <>
+                    <Maximize2 className="h-3.5 w-3.5" />
+                    <span className="hidden sm:inline">Full Screen</span>
+                  </>
+                )}
+              </button>
             </div>
+
+            {/* Full-Screen Floating Progress & Window Controls */}
+            {isMapFullscreen && (
+              <div className="absolute bottom-4 right-3 z-[500] hidden sm:flex items-center gap-3 rounded-xl border border-slate-700/70 bg-[#070D19]/90 px-3.5 py-2.5 backdrop-blur-md shadow-2xl animate-fade-up">
+                <div className="flex items-center gap-1 rounded-lg border border-slate-700/80 bg-[#0A1222] p-0.5">
+                  <button
+                    type="button"
+                    onClick={() => setSeatSide("left")}
+                    className={`rounded-md px-2 py-1 text-[11px] font-semibold transition-all ${
+                      seatSide === "left"
+                        ? "bg-sky-500 text-slate-950"
+                        : "text-slate-400 hover:text-slate-200"
+                    }`}
+                  >
+                    Left (A)
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setSeatSide("right")}
+                    className={`rounded-md px-2 py-1 text-[11px] font-semibold transition-all ${
+                      seatSide === "right"
+                        ? "bg-amber-400 text-slate-950"
+                        : "text-slate-400 hover:text-slate-200"
+                    }`}
+                  >
+                    Right (F)
+                  </button>
+                </div>
+                <div className="flex items-center gap-2 font-mono text-[11px] text-slate-200">
+                  <span className="text-sky-400 font-bold">{activeInstance.originIata}</span>
+                  <input
+                    type="range"
+                    min={0}
+                    max={1000}
+                    value={Math.round(progress * 1000)}
+                    onChange={(e) => {
+                      setTrackingMode("manual");
+                      setProgress(Number(e.target.value) / 1000);
+                    }}
+                    aria-label="Flight progress scrubber"
+                    className="w-36 accent-sky-400"
+                  />
+                  <span className="text-emerald-400 font-bold">{mapDestination.code}</span>
+                  <span className="text-slate-400">{Math.round(progress * 100)}%</span>
+                </div>
+              </div>
+            )}
 
             {/* Floating Live Window Spotlight Banner */}
             {visibleNowLandmarks.length > 0 && (
