@@ -165,7 +165,7 @@ function createOfflineSatelliteLayer(getAirplaneMode: () => boolean) {
   return new (OfflineLayer as unknown as new (opts?: L.GridLayerOptions) => L.GridLayer)({
     tileSize: 256,
     minZoom: 2,
-    maxZoom: 10,
+    maxZoom: 14,
     attribution: "Satellite: Esri World Imagery · Cached locally for offline flight use",
   });
 }
@@ -508,15 +508,15 @@ export default function OfflineSatelliteMap({
       });
 
       marker.bindPopup(
-        `<div style="font-family:system-ui,sans-serif;font-size:12px;line-height:1.4;color:#0F172A;min-width:150px;">
-          <div style="font-size:10px;text-transform:uppercase;letter-spacing:0.05em;color:${
-            feature.kind === "water" ? "#0284C7" : "#D97706"
+        `<div style="font-family:system-ui,sans-serif;font-size:12px;line-height:1.45;color:#F8FAFC;min-width:160px;">
+          <div style="font-size:10px;text-transform:uppercase;letter-spacing:0.06em;color:${
+            feature.kind === "water" ? "#38BDF8" : "#FBBF24"
           };font-weight:700;">${kindLabel}</div>
-          <div style="font-weight:700;font-size:13px;margin-top:1px;">${feature.name}</div>
-          <div style="color:#475569;font-size:11px;">${feature.region}</div>
-          <div style="margin-top:5px;padding-top:4px;border-top:1px solid #E2E8F0;font-size:11px;color:#334155;">
+          <div style="font-weight:700;font-size:14px;margin-top:2px;color:#F8FAFC;">${feature.name}</div>
+          <div style="color:#94A3B8;font-size:11px;">${feature.region}</div>
+          <div style="margin-top:6px;padding-top:6px;border-top:1px solid rgba(148,163,184,0.22);font-size:11px;color:#CBD5E1;">
             <div>${sideLabel} · ${crossTrackKm} km from path</div>
-            <div>ETA: T+${formatDuration(etaMinutes)}</div>
+            <div style="color:#E2E8F0;font-weight:600;margin-top:1px;">ETA: T+${formatDuration(etaMinutes)}</div>
           </div>
         </div>`
       );

@@ -153,6 +153,14 @@ body {
   background: #0e1729 !important;
 }
 
+.leaflet-popup-close-button {
+  color: #94a3b8 !important;
+}
+
+.leaflet-popup-close-button:hover {
+  color: #f8fafc !important;
+}
+
 /* Custom sleek range slider */
 input[type="range"].flight-scrubber {
   -webkit-appearance: none;
