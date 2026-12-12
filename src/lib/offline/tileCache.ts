@@ -189,7 +189,7 @@ export async function downloadCorridorTiles(
   let bytesDownloaded = 0;
   let cachedHits = 0;
 
-  const concurrency = 6;
+  const concurrency = 10;
   let cursor = 0;
 
   async function worker() {

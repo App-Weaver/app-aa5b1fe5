@@ -8,7 +8,7 @@
     "start": "next start",
     "lint": "eslint",
     "typecheck": "tsc --noEmit",
-    "test": "tsx --test src/lib/flight/__tests__/lookup.test.ts src/lib/flight/__tests__/aeroapi.test.ts",
+    "test": "tsx --test src/lib/flight/__tests__/lookup.test.ts src/lib/flight/__tests__/aeroapi.test.ts src/lib/flight/__tests__/mapFeatures.test.ts",
     "db:migrate": "node scripts/migrate.mjs"
   },
   "dependencies": {

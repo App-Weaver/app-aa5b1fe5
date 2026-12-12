@@ -47,6 +47,7 @@ import {
 } from "@/lib/flight/lookup";
 import type { FlightStatus } from "@/lib/flight/cache";
 import { AERIAL_LANDMARKS, type LandmarkCategory } from "@/lib/flight/landmarks";
+import { computeRouteMapFeatures } from "@/lib/flight/routeFeatures";
 import {
   computeCorridorTiles,
   computeRouteLandmarks,
@@ -238,8 +239,12 @@ export function WindowSeatApp({
   const [gpsOverride, setGpsOverride] = useState<{ lat: number; lng: number } | null>(null);
   const [gpsStatus, setGpsStatus] = useState<string | null>(null);
   const [followAircraft, setFollowAircraft] = useState(false);
+  const [showRouteCities, setShowRouteCities] = useState(true);
+  const [showRouteWater, setShowRouteWater] = useState(true);
   const [isMapFullscreen, setIsMapFullscreen] = useState(false);
   const mapContainerRef = useRef<HTMLDivElement | null>(null);
+  const isMapFullscreenRef = useRef(false);
+  const userExitedFullscreenRef = useRef(false);
 
   // Offline & connectivity state
   const [isBrowserOnline, setIsBrowserOnline] = useState(true);
@@ -306,6 +311,29 @@ export function WindowSeatApp({
     [routeLandmarks, seatSide, progress]
   );
 
+  const routeFeatures = useMemo(
+    () => computeRouteMapFeatures(pathPoints),
+    [pathPoints]
+  );
+
+  const visibleRouteFeatures = useMemo(
+    () =>
+      routeFeatures.filter((f) =>
+        f.feature.kind === "city" ? showRouteCities : showRouteWater
+      ),
+    [routeFeatures, showRouteCities, showRouteWater]
+  );
+
+  const routeCityCount = useMemo(
+    () => routeFeatures.filter((f) => f.feature.kind === "city").length,
+    [routeFeatures]
+  );
+
+  const routeWaterCount = useMemo(
+    () => routeFeatures.filter((f) => f.feature.kind === "water").length,
+    [routeFeatures]
+  );
+
   const filteredLandmarks = useMemo(
     () =>
       filterWindowOnly
@@ -341,15 +369,62 @@ export function WindowSeatApp({
     };
   }, []);
 
-  // Sync browser Fullscreen API & Escape key for full-screen map mode
+  const persistFullscreenPreference = useCallback((enabled: boolean) => {
+    try {
+      window.localStorage.setItem("windowseat_map_fullscreen", enabled ? "1" : "0");
+    } catch {
+      // Ignore storage restrictions
+    }
+  }, []);
+
+  // Restore persisted full-screen map mode when returning to the app
   useEffect(() => {
+    try {
+      if (window.localStorage.getItem("windowseat_map_fullscreen") === "1") {
+        isMapFullscreenRef.current = true;
+        setIsMapFullscreen(true);
+      }
+    } catch {
+      // Ignore storage restrictions
+    }
+  }, []);
+
+  // Keep map full screen across tab switches, app switches & returns
+  useEffect(() => {
+    isMapFullscreenRef.current = isMapFullscreen;
+
     const onFullscreenChange = () => {
-      if (!document.fullscreenElement) {
-        setIsMapFullscreen(false);
+      if (!document.fullscreenElement && isMapFullscreenRef.current) {
+        // Only exit full-screen if the user explicitly requested exit.
+        // If the browser dropped native fullscreen because the user left the tab/app
+        // or locked their screen, keep the viewport-fixed full-screen map active!
+        if (userExitedFullscreenRef.current) {
+          userExitedFullscreenRef.current = false;
+          persistFullscreenPreference(false);
+          setIsMapFullscreen(false);
+        }
       }
     };
+
+    const onReturnToApp = () => {
+      if (document.visibilityState === "hidden") return;
+      try {
+        const persisted = window.localStorage.getItem("windowseat_map_fullscreen") === "1";
+        if (persisted || isMapFullscreenRef.current) {
+          setIsMapFullscreen(true);
+          document.body.style.overflow = "hidden";
+        }
+      } catch {
+        if (isMapFullscreenRef.current) {
+          document.body.style.overflow = "hidden";
+        }
+      }
+    };
+
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === "Escape" && isMapFullscreen) {
+        userExitedFullscreenRef.current = true;
+        persistFullscreenPreference(false);
         if (document.fullscreenElement) {
           document.exitFullscreen().catch(() => undefined);
         }
@@ -358,6 +433,9 @@ export function WindowSeatApp({
     };
 
     document.addEventListener("fullscreenchange", onFullscreenChange);
+    document.addEventListener("visibilitychange", onReturnToApp);
+    window.addEventListener("pageshow", onReturnToApp);
+    window.addEventListener("focus", onReturnToApp);
     window.addEventListener("keydown", onKeyDown);
 
     if (isMapFullscreen) {
@@ -368,13 +446,18 @@ export function WindowSeatApp({
 
     return () => {
       document.removeEventListener("fullscreenchange", onFullscreenChange);
+      document.removeEventListener("visibilitychange", onReturnToApp);
+      window.removeEventListener("pageshow", onReturnToApp);
+      window.removeEventListener("focus", onReturnToApp);
       window.removeEventListener("keydown", onKeyDown);
       document.body.style.overflow = "";
     };
-  }, [isMapFullscreen]);
+  }, [isMapFullscreen, persistFullscreenPreference]);
 
   const toggleMapFullscreen = useCallback(async () => {
     if (isMapFullscreen) {
+      userExitedFullscreenRef.current = true;
+      persistFullscreenPreference(false);
       if (document.fullscreenElement) {
         await document.exitFullscreen().catch(() => undefined);
       }
@@ -382,6 +465,8 @@ export function WindowSeatApp({
       return;
     }
 
+    userExitedFullscreenRef.current = false;
+    persistFullscreenPreference(true);
     setIsMapFullscreen(true);
     const el = mapContainerRef.current;
     if (el && typeof el.requestFullscreen === "function") {
@@ -391,7 +476,7 @@ export function WindowSeatApp({
         // Fallback to viewport-fixed fullscreen overlay
       }
     }
-  }, [isMapFullscreen]);
+  }, [isMapFullscreen, persistFullscreenPreference]);
 
   // Load IndexedDB offline packs & cache stats
   const refreshOfflineStorage = useCallback(async () => {
@@ -640,7 +725,8 @@ export function WindowSeatApp({
     setDownloading(true);
 
     try {
-      const zoomLevels = [3, 4, 5, 6];
+      // Download overview through zoomed-in satellite tiles (z3-z9) along the flight path
+      const zoomLevels = [3, 4, 5, 6, 7, 8, 9];
       const corridorTiles = computeCorridorTiles(pathPoints, zoomLevels);
       setDownloadProgress({
         completed: 0,
@@ -1407,6 +1493,7 @@ export function WindowSeatApp({
               gpsOverride={gpsOverride}
               seatSide={seatSide}
               landmarks={routeLandmarks}
+              routeFeatures={visibleRouteFeatures}
               selectedLandmarkId={selectedLandmarkId}
               onSelectLandmark={(id) => {
                 setSelectedLandmarkId(id);
@@ -1457,8 +1544,38 @@ export function WindowSeatApp({
               )}
             </div>
 
-            {/* Top-Right Map Controls (Follow Plane & Full Screen) */}
-            <div className="absolute right-3 top-3 z-[500] flex items-center gap-2">
+            {/* Top-Right Map Controls (Cities, Water, Follow Plane & Full Screen) */}
+            <div className="absolute right-3 top-3 z-[500] flex flex-wrap items-center justify-end gap-1.5 sm:gap-2">
+              <button
+                type="button"
+                onClick={() => setShowRouteCities((v) => !v)}
+                title="Toggle city markers along the flight path"
+                className={`flex items-center gap-1.5 rounded-xl border px-2.5 py-2 text-xs font-medium backdrop-blur-md shadow-lg btn-interactive ${
+                  showRouteCities
+                    ? "border-amber-400/50 bg-amber-500/20 text-amber-100"
+                    : "border-slate-700/70 bg-[#070D19]/88 text-slate-400 hover:border-slate-600"
+                }`}
+              >
+                <span className="h-2 w-2 rounded-full bg-amber-400" />
+                <span className="hidden md:inline">Cities</span>
+                <span className="font-mono text-[10px] opacity-80">{routeCityCount}</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setShowRouteWater((v) => !v)}
+                title="Toggle large bodies of water along the flight path"
+                className={`flex items-center gap-1.5 rounded-xl border px-2.5 py-2 text-xs font-medium backdrop-blur-md shadow-lg btn-interactive ${
+                  showRouteWater
+                    ? "border-sky-400/50 bg-sky-500/20 text-sky-100"
+                    : "border-slate-700/70 bg-[#070D19]/88 text-slate-400 hover:border-slate-600"
+                }`}
+              >
+                <Waves className="h-3.5 w-3.5 text-sky-400" />
+                <span className="hidden md:inline">Water</span>
+                <span className="font-mono text-[10px] opacity-80">{routeWaterCount}</span>
+              </button>
+
               <button
                 type="button"
                 onClick={() => setFollowAircraft((v) => !v)}

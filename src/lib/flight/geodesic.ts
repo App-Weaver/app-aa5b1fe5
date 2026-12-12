@@ -348,7 +348,8 @@ export function latLngToTile(lat: number, lng: number, z: number): TileCoord {
 
 export function computeCorridorTiles(
   points: FlightPathPoint[],
-  zoomLevels: number[] = [3, 4, 5, 6]
+  zoomLevels: number[] = [3, 4, 5, 6, 7, 8, 9],
+  maxTiles = 950
 ): TileCoord[] {
   const tileSet = new Map<string, TileCoord>();
 
@@ -368,28 +369,46 @@ export function computeCorridorTiles(
   };
 
   for (const z of zoomLevels) {
-    const radius = z <= 4 ? 1 : 1;
-    // Sample every point along the route
-    for (let i = 0; i < points.length; i += z <= 4 ? 4 : 2) {
+    // Wide corridor on overview/mid zooms; focused tight corridor on high zooms (8-9)
+    const corridorRadius = z <= 7 ? 1 : z === 8 ? 1 : 0;
+    const step = z <= 4 ? 4 : z <= 6 ? 2 : 1;
+
+    for (let i = 0; i < points.length; i += step) {
       const pt = points[i];
       const tile = latLngToTile(pt.lat, pt.lng, z);
-      addTileWithRadius(z, tile.x, tile.y, radius);
+      addTileWithRadius(z, tile.x, tile.y, corridorRadius);
+
+      // For zoomed-in levels (z >= 7), interpolate midpoints between consecutive samples
+      // so no diagonal tile along the flight path is ever skipped
+      if (z >= 7 && i + 1 < points.length) {
+        const next = points[i + 1];
+        let dLng = next.lng - pt.lng;
+        if (dLng > 180) dLng -= 360;
+        if (dLng < -180) dLng += 360;
+        if (Math.abs(dLng) < 40) {
+          const midLat = (pt.lat + next.lat) / 2;
+          const midLng = pt.lng + dLng / 2;
+          const midTile = latLngToTile(midLat, midLng, z);
+          addTileWithRadius(z, midTile.x, midTile.y, corridorRadius);
+        }
+      }
     }
-    // Always include endpoints
+
+    // Always include zoomed-in surroundings around origin & destination airports
     if (points.length > 0) {
+      const endpointRadius = z <= 9 ? 1 : 0;
       const startTile = latLngToTile(points[0].lat, points[0].lng, z);
       const endTile = latLngToTile(
         points[points.length - 1].lat,
         points[points.length - 1].lng,
         z
       );
-      addTileWithRadius(z, startTile.x, startTile.y, radius);
-      addTileWithRadius(z, endTile.x, endTile.y, radius);
+      addTileWithRadius(z, startTile.x, startTile.y, endpointRadius);
+      addTileWithRadius(z, endTile.x, endTile.y, endpointRadius);
     }
   }
 
-  // Cap at 220 tiles for fast, reliable pre-flight downloads
-  return Array.from(tileSet.values()).slice(0, 220);
+  return Array.from(tileSet.values()).slice(0, maxTiles);
 }
 
 /**
