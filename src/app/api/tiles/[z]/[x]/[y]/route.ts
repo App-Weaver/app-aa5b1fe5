@@ -15,7 +15,7 @@ export async function GET(_request: Request, context: TileParams) {
     !Number.isInteger(x) ||
     !Number.isInteger(y) ||
     z < 0 ||
-    z > 11
+    z > 14
   ) {
     return NextResponse.json({ error: "Invalid tile coordinates" }, { status: 400 });
   }

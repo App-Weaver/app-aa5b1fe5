@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useRef } from "react";
+import { useEffect, useRef, useState } from "react";
 import L from "leaflet";
 import type { Airport } from "@/lib/flight/airports";
 import {
@@ -74,7 +74,7 @@ function createOfflineSatelliteLayer(getAirplaneMode: () => boolean) {
       const x = ((coords.x % n) + n) % n;
       const y = coords.y;
 
-      if (y < 0 || y >= n || coords.z < 0 || coords.z > 11) {
+      if (y < 0 || y >= n || coords.z < 0 || coords.z > 14) {
         drawOfflineFallbackTile(tile, coords);
         setTimeout(() => done(undefined, tile), 0);
         return tile;
@@ -107,8 +107,8 @@ function createOfflineSatelliteLayer(getAirplaneMode: () => boolean) {
       };
 
       const tryParentTileOrFallback = async () => {
-        // Upscale from nearest cached parent tile so zoomed-in offline views stay seamless
-        for (let dz = 1; dz <= 3; dz++) {
+        // Upscale from nearest cached parent tile so close-up offline views (z11-z14) stay seamless
+        for (let dz = 1; dz <= 6; dz++) {
           const pz = coords.z - dz;
           if (pz < 2) break;
           const factor = 2 ** dz;
@@ -240,7 +240,11 @@ function createLandmarkIcon(
   });
 }
 
-function createRouteFeatureIcon(name: string, kind: "city" | "water") {
+function createRouteFeatureIcon(
+  name: string,
+  kind: "city" | "water",
+  tier: "major" | "small" = "major"
+) {
   if (kind === "water") {
     return L.divIcon({
       className: "windowseat-water-marker",
@@ -250,6 +254,18 @@ function createRouteFeatureIcon(name: string, kind: "city" | "water") {
       </div>`,
       iconSize: [10, 10],
       iconAnchor: [5, 5],
+    });
+  }
+
+  if (tier === "small") {
+    return L.divIcon({
+      className: "windowseat-small-city-marker",
+      html: `<div style="display:flex;align-items:center;gap:3px;transform:translate(-50%,-50%);cursor:pointer;white-space:nowrap;">
+        <span style="width:5px;height:5px;border-radius:999px;background:#FDE68A;border:1px solid #070D19;flex-shrink:0;"></span>
+        <span style="background:rgba(15,23,42,0.75);border:1px solid rgba(148,163,184,0.28);color:#CBD5E1;padding:0.5px 4.5px;border-radius:4px;font-size:9.5px;font-weight:500;box-shadow:0 1px 4px rgba(0,0,0,0.4);">${name}</span>
+      </div>`,
+      iconSize: [8, 8],
+      iconAnchor: [4, 4],
     });
   }
 
@@ -288,6 +304,7 @@ export default function OfflineSatelliteMap({
   const dynamicLayerRef = useRef<L.LayerGroup | null>(null);
   const landmarksLayerRef = useRef<L.LayerGroup | null>(null);
   const airplaneModeRef = useRef(airplaneMode);
+  const [mapZoom, setMapZoom] = useState(5);
 
   airplaneModeRef.current = airplaneMode;
 
@@ -299,10 +316,15 @@ export default function OfflineSatelliteMap({
       center: [currentPoint.lat, currentPoint.lng],
       zoom: 5,
       minZoom: 2,
-      maxZoom: 10,
+      maxZoom: 14,
       zoomControl: true,
       worldCopyJump: true,
     });
+
+    const onZoomEnd = () => {
+      setMapZoom(map.getZoom());
+    };
+    map.on("zoomend", onZoomEnd);
 
     const satelliteLayer = createOfflineSatelliteLayer(() => airplaneModeRef.current);
     satelliteLayer.addTo(map);
@@ -332,6 +354,7 @@ export default function OfflineSatelliteMap({
     document.addEventListener("visibilitychange", onVisibility);
 
     return () => {
+      map.off("zoomend", onZoomEnd);
       document.removeEventListener("visibilitychange", onVisibility);
       resizeObserver?.disconnect();
       map.remove();
@@ -460,17 +483,28 @@ export default function OfflineSatelliteMap({
 
     for (const item of routeFeatures) {
       const { feature, side, crossTrackKm, etaMinutes } = item;
+      const tier = feature.tier ?? "major";
+      // Reveal smaller regional cities once zoomed in to z >= 6 so overview stays readable
+      if (feature.kind === "city" && tier === "small" && mapZoom < 6) {
+        continue;
+      }
+
       const sideLabel =
         side === "below"
           ? "Directly below path"
           : side === "left"
           ? "Left window (A)"
           : "Right window (F)";
-      const kindLabel = feature.kind === "water" ? "Body of Water" : "City";
+      const kindLabel =
+        feature.kind === "water"
+          ? "Body of Water"
+          : tier === "small"
+          ? "Regional City"
+          : "City";
 
       const marker = L.marker([feature.lat, feature.lng], {
-        icon: createRouteFeatureIcon(feature.name, feature.kind),
-        zIndexOffset: feature.kind === "water" ? 180 : 220,
+        icon: createRouteFeatureIcon(feature.name, feature.kind, tier),
+        zIndexOffset: feature.kind === "water" ? 180 : tier === "small" ? 150 : 220,
       });
 
       marker.bindPopup(
@@ -489,7 +523,7 @@ export default function OfflineSatelliteMap({
 
       marker.addTo(featGroup);
     }
-  }, [routeFeatures]);
+  }, [routeFeatures, mapZoom]);
 
   // Render landmark markers
   useEffect(() => {

@@ -725,8 +725,8 @@ export function WindowSeatApp({
     setDownloading(true);
 
     try {
-      // Download overview through zoomed-in satellite tiles (z3-z9) along the flight path
-      const zoomLevels = [3, 4, 5, 6, 7, 8, 9];
+      // Download overview through zoomed-in satellite tiles (z3-z10) along the flight path
+      const zoomLevels = [3, 4, 5, 6, 7, 8, 9, 10];
       const corridorTiles = computeCorridorTiles(pathPoints, zoomLevels);
       setDownloadProgress({
         completed: 0,

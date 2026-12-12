@@ -348,8 +348,8 @@ export function latLngToTile(lat: number, lng: number, z: number): TileCoord {
 
 export function computeCorridorTiles(
   points: FlightPathPoint[],
-  zoomLevels: number[] = [3, 4, 5, 6, 7, 8, 9],
-  maxTiles = 950
+  zoomLevels: number[] = [3, 4, 5, 6, 7, 8, 9, 10],
+  maxTiles = 1400
 ): TileCoord[] {
   const tileSet = new Map<string, TileCoord>();
 
